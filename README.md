@@ -66,17 +66,42 @@ cmake -S . -B build -G Ninja -DBUILD_TESTING=OFF
 cmake --build build --parallel
 ```
 
-Create relocatable `.tar.gz` and `.zip` release archives with:
+Create the platform's release archives and native package with:
 
 ```sh
 cmake --build build --target package
 ```
 
-The archives contain the Flecha compiler, Longbow, `flecha-lsp`, their required
+The packages contain the Flecha compiler, Longbow, `flecha-lsp`, their required
 shared runtime dependencies, the Flecha runtime and standard library,
 reference documentation, and Visual Studio Code and Neovim support.
-See [`docs/release_0_3.md`](docs/release_0_3.md) for the established Linux,
-Windows, and macOS release-qualification baseline.
+See the [`0.4.0 release notes`](docs/release_0_4_0.md) for supported targets,
+installation, migration, and release qualification.
+
+### Install Flecha 0.4.0
+
+The signed Windows installer and Debian package install `flecha`, `longbow`,
+and `flecha-lsp` together. Download them from the
+[Flecha 0.4.0 release](https://github.com/segfaultcafe/flecha/releases/tag/v0.4.0)
+and verify `SHA256SUMS` before installation:
+
+```text
+flecha-0.4.0-windows-x86_64.exe
+flecha-0.4.0-linux-x86_64.deb
+```
+
+Linux and macOS can use the checksum-verifying fallback installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO \
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.sh
+sh install.sh
+```
+
+The qualified release is also prepared for Homebrew, WinGet, MSYS2 UCRT64,
+the Flecha APT repository, and the `flecha-bin` AUR package. See the
+[`distribution guide`](docs/distribution.md) for package-manager commands,
+portable archives, signing, and promotion status.
 
 ### Docker sandbox
 
@@ -120,7 +145,7 @@ build/flecha build examples/hello.fl -o build/hello
 The example prints:
 
 ```text
-Flecha v0.3: 42
+Flecha v0.4: 42
 ```
 
 The compiler also supports explicit output stages:
@@ -154,7 +179,7 @@ i32 main() {
         total = total + value;
     }
 
-    stdout("Flecha v0.3: ");
+    stdout("Flecha v0.4: ");
     stdoutln(total);
     return 0;
 }
@@ -329,6 +354,8 @@ Makefile                Convenient build, test, and example targets
 - [`docs/release_0_3_1.md`](docs/release_0_3_1.md) — v0.3.1 JSON slice bug-fix notes
 - [`docs/release_0_3_2.md`](docs/release_0_3_2.md) — v0.3.2 analyzer protocol and correctness fixes
 - [`docs/release_0_3_3.md`](docs/release_0_3_3.md) — v0.3.3 Longbow development-toolchain compatibility fix
+- [`docs/release_0_4_0.md`](docs/release_0_4_0.md) — v0.4.0 release, installation, migration, and limitations
+- [`docs/distribution.md`](docs/distribution.md) — native packages, fallback installers, signing, and channel promotion
 - [`docs/standard_library.md`](docs/standard_library.md) — generated public module and declaration index
 - [`docs/toolchains.md`](docs/toolchains.md) — supported compiler, LLVM, linker, SDK, and CI versions
 - [`docs/semantic_analysis.md`](docs/semantic_analysis.md) — name binding, types, scopes, and analysis pipeline
@@ -392,7 +419,7 @@ Pull requests run unit and native tests, sanitizers, editor checks, VSIX
 packaging, and cross-platform package smoke tests. Publishing a GitHub Release
 with a matching semantic version tag builds and attaches the
 Linux, Windows, and macOS bundles plus the Visual Studio Code extension. See the
-[`0.1 release automation guide`](docs/release_0_1.md#automation).
+[`distribution and release guide`](docs/distribution.md#release-order).
 
 The working tree may contain experimental language work, so changes should preserve existing diagnostics, examples, and test fixtures unless the behavior change is intentional and documented.
 

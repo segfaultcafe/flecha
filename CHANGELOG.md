@@ -2,8 +2,18 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-11-29
+
+Flecha 0.4.0 adds typed behavior derivation, signature-only interfaces,
+scoped single-threaded async execution, a bundled language server, broader
+standard-library foundations, and native package distribution. See the
+[release and upgrade notes](docs/release_0_4_0.md) for installation, migration,
+supported targets, and known limitations.
+
 ### Fixed
 
+- Raw-storage extraction retains destructible values until ownership is
+  transferred, preventing removed strings from leaking in owning collections.
 - Analyzer and LSP semantic tokens distinguish implicit `build` receivers from
   ordinary local variables, including receivers in nested build expressions.
 

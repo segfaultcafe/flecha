@@ -5559,6 +5559,8 @@ bool LlvmCodeGenerator::EmitInto(const lowering::BoundExpression& expression,
                 .BuiltIn() == semantic::BuiltInFunction::StorageExtract) {
         llvm::Value* value = EmitExpression(expression);
         if (!value) return false;
+        value = EmitValueCopy(value, type, false);
+        if (!value) return false;
         _builder.CreateStore(value, destination);
         return true;
     }
@@ -5996,7 +5998,28 @@ llvm::Value* LlvmCodeGenerator::EmitStorageCall(
         if (RequiresTypedDestruction(element))
             _builder.CreateStore(llvm::Constant::getNullValue(MapType(element)),
                                  destination);
-        return value;
+        if (!RequiresTypedDestruction(element)) return value;
+
+        // Extraction transfers the live value out of raw storage. Keep that
+        // ownership in a normal cleanup slot until the surrounding expression
+        // either consumes it or reaches the end of its lexical scope. Without
+        // this slot, copying an extracted string into a local abandons the
+        // allocation that was cleared from the raw-storage source.
+        auto* owner =
+            CreateOwnedValueTemporary(element, "storage.extracted.owner");
+        EmitValueStorageCleanup(owner, element);
+        _builder.CreateStore(value, owner);
+        if (element.ContainsStructure())
+            _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
+                                 LifetimeFlag(owner));
+        llvm::Value* extracted = _builder.CreateLoad(
+            MapType(element), owner, "storage.extracted.value");
+        if (element.Kind() == semantic::SemanticTypeKind::String)
+            _freshOwnedStrings.emplace(extracted,
+                                       llvm::cast<llvm::AllocaInst>(owner));
+        else if (!element.IsCopyable())
+            _freshOwnedValues.emplace(extracted, owner);
+        return extracted;
     }
     if (intrinsic == semantic::BuiltInFunction::StorageInitialize) {
         llvm::Value* value = arguments[2];
