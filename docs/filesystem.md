@@ -320,6 +320,29 @@ repeats this operation and reports `IoError.UnexpectedEof` when input ends
 before the destination is full. Zero-length reads succeed without touching the
 underlying reader.
 
+`BufferedReader::readUntil(delimiter, maximum)` collects a bounded record into
+an owning `Buffer`. The delimiter is a nonempty byte sequence, may cross any
+number of internal refills, and is included in a terminated result. The
+returned boolean reports whether the complete delimiter was found. A clean EOF
+is an empty unterminated result, while a nonempty unterminated result is the
+final record. An empty delimiter reports `IoError.InvalidOptions`.
+
+The maximum counts every returned byte, including an included delimiter. At
+the exact maximum the reader refills if necessary to distinguish EOF from a
+larger record; an available next byte reports `IoError.TooLarge` without
+consuming that byte. Allocation and limit failures return the valid bounded
+prefix and preserve the first byte that could not be appended. Source bytes
+returned with an error are appended first, and the same error accompanies the
+valid partial record once its final buffered byte is consumed. A source count
+larger than the destination reports `IoError.ReadFailed`.
+
+`BufferedReader::readLine(maximum)` follows the same rules with a single LF
+delimiter. Its returned line excludes LF and removes one CR immediately before
+that LF. A CR elsewhere is data. The maximum still counts the consumed line
+ending before removal, so bounds remain identical to `readUntil`. These rules
+are byte-oriented, independent of host newline conventions, and do not perform
+UTF-8 validation.
+
 `BufferedWriter::write` buffers small inputs. When pending data prevents a new
 input from fitting, it is drained before any byte from the new input is
 accepted. Inputs at least as large as the capacity are written directly when

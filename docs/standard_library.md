@@ -684,6 +684,8 @@ export structure BufferedWriter << stream::Writable {
 // Public methods
 (BufferedReader, error) BufferedReader::withCapacity(&stream::Readable source, usize capacity,) <-source;
 (usize, error) BufferedReader::read(&self, []u8 destination) override;
+(buffer::Buffer, bool, error) BufferedReader::readUntil(&self, []const u8 delimiter, usize maximum,);
+(buffer::Buffer, bool, error) BufferedReader::readLine(&self, usize maximum,);
 (BufferedWriter, error) BufferedWriter::withCapacity(&stream::Writable sink, usize capacity,) <-sink;
 (usize, error) BufferedWriter::write(&self, []const u8 source) override;
 error BufferedWriter::flush(&self);
