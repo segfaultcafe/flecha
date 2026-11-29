@@ -1,0 +1,129 @@
+# Flecha distribution
+
+Flecha 0.4 distributes one qualified toolchain bundle per supported platform.
+Every bundle contains `flecha`, `longbow`, `flecha-lsp`, the runtime, the
+standard library, and editor integration. Package-manager recipes consume those
+same release artifacts instead of rebuilding an unqualified variant.
+
+## Release artifacts
+
+The release workflow produces and clean-installs:
+
+| Platform | Portable bundle | Native package |
+|---|---|---|
+| Linux x86-64 | `.tar.gz`, `.zip` | `.deb` installed under `/opt/flecha` |
+| Windows x86-64 | `.tar.gz`, `.zip` | signed NSIS `.exe` |
+| macOS Intel | `.tar.gz`, `.zip` | Homebrew formula generated from the archive |
+| macOS Apple silicon | `.tar.gz`, `.zip` | Homebrew formula generated from the archive |
+
+The Debian and Windows packages are tested after installation in the same clean
+consumer jobs that exercise the portable archives. Publication stops if the
+compiler, language server, bundled runtime, or native smoke test fails.
+
+Windows release publication requires these GitHub Actions secrets:
+
+- `WINDOWS_CODESIGN_PFX_BASE64`: the base64-encoded code-signing certificate;
+- `WINDOWS_CODESIGN_PASSWORD`: the certificate password.
+
+The release job signs the three executables before packaging and timestamps and
+signs the NSIS installer afterward. A release cannot publish an unsigned
+Windows installer.
+
+## Fallback installers
+
+After `v0.4.0` is published, Linux and macOS users can install the compiler and
+language server together with:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO \
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.sh
+sh install.sh
+```
+
+Windows PowerShell users can use:
+
+```powershell
+Invoke-WebRequest `
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.ps1 `
+  -OutFile install.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Both scripts verify the selected archive against the release `SHA256SUMS`. The
+Unix installer links all three commands into `~/.local/bin`. The PowerShell
+installer uses a stable `%LOCALAPPDATA%\Flecha\current\bin` junction and adds it
+to the user `PATH`. Local archives can be qualified before release with
+`--archive` and `--checksums` (Unix) or `-ArchivePath` and `-ChecksumsPath`
+(PowerShell).
+
+## Package-manager metadata
+
+`tools/generate_distribution_metadata.py` accepts only a complete final
+`SHA256SUMS`. It generates:
+
+- a formula for the `segfaultcafe/homebrew-tap` repository;
+- the three WinGet manifests for `Flecha.Flecha`;
+- an AUR `flecha-bin` `PKGBUILD`;
+- an MSYS2 UCRT64 `PKGBUILD`;
+- the APT client source definition; and
+- a machine-readable release asset manifest.
+
+The release workflow attaches this metadata as
+`flecha-distribution-metadata-VERSION.tar.gz`. Regenerate it locally with:
+
+```sh
+python3 tools/generate_distribution_metadata.py \
+  --version 0.4.0 \
+  --checksums path/to/SHA256SUMS \
+  --output build/distribution-metadata
+```
+
+`make test-distribution` checks the generator and the shell installer syntax.
+The generated files deliberately live in the release output, not in this
+repository, so stale hashes cannot be merged before the final binaries exist.
+
+## Channel promotion
+
+Promote channels only after the GitHub release workflow finishes successfully:
+
+1. Commit `homebrew/Formula/flecha.rb` to `segfaultcafe/homebrew-tap`. Users can
+   then run `brew install segfaultcafe/tap/flecha`.
+2. Submit the generated WinGet directory to `microsoft/winget-pkgs` after
+   validating it with `winget validate`.
+3. Publish the AUR `PKGBUILD` to the `flecha-bin` AUR Git repository and run
+   `namcap` against the built package.
+4. Submit the UCRT64 recipe to MSYS2 after a clean `makepkg-mingw -sCLf` build.
+5. Build the signed APT tree and publish it to the `flecha-apt` Pages repository.
+
+Build an APT tree from the qualified `.deb` with:
+
+```sh
+packaging/apt/build-repository.sh \
+  flecha-0.4.0-linux-x86_64.deb \
+  build/flecha-apt stable FLECHA_APT_SIGNING_KEY
+```
+
+The command requires `dpkg-scanpackages`, `apt-ftparchive`, and a local GPG
+secret key. Publish the resulting directory atomically, export the public key as
+`flecha.gpg`, and verify installation from a machine that has never used the
+repository.
+
+Marketplace and Open VSX publication are a separate promotion decision. The
+release continues to attach the verified VSIX, but it does not publish to either
+marketplace until the publisher identities, tokens, listing text, and rollback
+policy are approved.
+
+## Release order
+
+1. Merge the remaining 0.4 implementation and documentation work.
+2. Cut the release-preparation branch named by the release process.
+3. Run `make test-full`, sanitizers, stress/hardening campaigns, and all package
+   qualification jobs.
+4. Configure and test Windows and APT signing credentials.
+5. Decide VS Marketplace and Open VSX promotion policy.
+6. Tag and publish `v0.4.0`; let the release workflow build, sign, install, and
+   qualify every artifact.
+7. Promote the exact qualified hashes to Homebrew, WinGet, MSYS2, APT, and AUR.
+
+Package-manager publication therefore follows the release, but its recipes and
+validation are prepared before the tag.
