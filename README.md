@@ -31,7 +31,7 @@ The compiler is implemented in modern C++ and currently includes a tokenizer, pa
 - LLVM IR emission and native executable/object generation
 - Human-readable source diagnostics
 - A small package/project workflow through `longbow`
-- Visual Studio Code language-server diagnostics and Neovim syntax support
+- Visual Studio Code and Neovim language-server integration
 
 ## Quick start
 
@@ -75,8 +75,8 @@ cmake --build build --target package
 The archives contain the Flecha compiler, Longbow, `flecha-lsp`, their required
 shared runtime dependencies, the Flecha runtime and standard library,
 reference documentation, and Visual Studio Code and Neovim support.
-See [`docs/release_0_3.md`](docs/release_0_3.md) for the current Linux,
-Windows, and macOS release gates.
+See [`docs/release_0_3.md`](docs/release_0_3.md) for the established Linux,
+Windows, and macOS release-qualification baseline.
 
 ### Docker sandbox
 
@@ -329,7 +329,7 @@ Makefile                Convenient build, test, and example targets
 - [`docs/release_0_3_1.md`](docs/release_0_3_1.md) — v0.3.1 JSON slice bug-fix notes
 - [`docs/release_0_3_2.md`](docs/release_0_3_2.md) — v0.3.2 analyzer protocol and correctness fixes
 - [`docs/release_0_3_3.md`](docs/release_0_3_3.md) — v0.3.3 Longbow development-toolchain compatibility fix
-- [`docs/standard_library.md`](docs/standard_library.md) — complete v0.3 public module and declaration index
+- [`docs/standard_library.md`](docs/standard_library.md) — generated public module and declaration index
 - [`docs/toolchains.md`](docs/toolchains.md) — supported compiler, LLVM, linker, SDK, and CI versions
 - [`docs/semantic_analysis.md`](docs/semantic_analysis.md) — name binding, types, scopes, and analysis pipeline
 - [`docs/llvm_codegen.md`](docs/llvm_codegen.md) — current LLVM backend scope and limitations

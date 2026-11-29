@@ -309,10 +309,10 @@ def render(modules: dict[str, SourceModule], metadata: dict[str, dict[str, str]]
         raise ValueError("; ".join(details))
 
     lines = [
-        "# Flecha 0.3 standard library",
+        "# Flecha standard library",
         "",
-        "This is the public API index for the standard library shipped with Flecha",
-        "0.3.0. Import names, declarations, and examples below are release contracts.",
+        "This is the generated public API index for Flecha's standard library.",
+        "Import names, declarations, and examples below are release contracts.",
         "The declaration appendix is generated directly from `std/src`; CI rejects a",
         "changed public surface until this checked-in reference and its module metadata",
         "are updated together.",

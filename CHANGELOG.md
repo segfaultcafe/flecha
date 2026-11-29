@@ -9,6 +9,9 @@
 
 ### Changed
 
+- Reserved `Array::push` exposes its checked store to optimized callers while
+  retaining fallible growth as a cold path; slice construction and append now
+  reserve once and initialize their destination range directly.
 - A logical `_test` module may access private fields and methods of structures
   and enums declared by its paired production module. The privilege remains
   one-way: test modules cannot be imported by runtime modules and cannot export
@@ -28,6 +31,10 @@
 
 - `std::io::stream::read_all` collects an arbitrary reader into an owning byte
   buffer with an explicit size limit and valid partial results on failure.
+- `BufferedReader::readUntil` and `readLine` provide bounded multi-byte record
+  reads with delimiter-aware EOF handling and valid partial results on error.
+- `std::time::civil` provides validated proleptic-Gregorian UTC values,
+  timestamp conversion, and strict parse/canonical-format RFC 3339 support.
 - `std::encoding::binary` supports canonical ZigZag signed varints for `i8`,
   `i16`, `i32`, and `i64`, including slice, cursor, and growable-buffer APIs.
 - Standard-library contributors now have focused Make targets for all

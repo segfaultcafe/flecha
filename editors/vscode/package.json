@@ -7,10 +7,10 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/alexbsec/flecha.git"
+    "url": "https://github.com/segfaultcafe/flecha.git"
   },
-  "homepage": "https://github.com/alexbsec/flecha",
-  "bugs": "https://github.com/alexbsec/flecha/issues",
+  "homepage": "https://github.com/segfaultcafe/flecha",
+  "bugs": "https://github.com/segfaultcafe/flecha/issues",
   "engines": {
     "vscode": "^1.85.0"
   },

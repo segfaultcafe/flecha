@@ -1,6 +1,6 @@
 # Time
 
-The exact v0.3 declarations and focused tests are indexed in the
+The current declarations and focused tests are indexed in the
 [standard-library reference](standard_library.md#std-time-duration).
 
 Flecha separates amounts of time, monotonic observations, and wall-clock
@@ -24,6 +24,7 @@ The public implementation lives under `std/src/time`:
 ```text
 std/src/time/duration.fl       Duration and all duration arithmetic
 std/src/time/clock.fl          Instant, Timestamp, clock queries, and sleep
+std/src/time/civil.fl          civil UTC conversion and RFC 3339 interchange
 std/src/time/errors.fl         stable time-domain errors
 std/src/time/runtime.fl        private declarations of the native ABI
 std/src/time/*_test.fl         Flecha contract tests
@@ -33,8 +34,9 @@ std/src/time/*_test.fl         Flecha contract tests
 arithmetic in Flecha and enters unsafe code only to query a clock or block the
 current thread. Native host integration lives in `src/runtime/time.cpp`, with
 declarations added to `src/include/runtime/runtime_abi.h` and the runtime build.
-`std/src/std.fl` imports `duration`, `clock`, and `errors as time_errors` so the
-installed standard-library package discovers and checks the complete surface.
+`std/src/std.fl` imports `duration`, `clock`, `civil`, and
+`errors as time_errors` so the installed standard-library package discovers
+and checks the complete surface.
 
 There is no public platform module, tick type, clock frequency, or native
 handle. Platform units are converted to normalized seconds and nanoseconds
@@ -301,8 +303,9 @@ export error TimeError {
 }
 ```
 
-Clock and sleep APIs perform no allocation. They therefore never return an
-allocation error.
+Clock, sleep, civil construction, conversion, and RFC 3339 parsing perform no
+allocation. Canonical RFC 3339 formatting allocates only its returned string
+and may report `AllocationError.OutOfMemory`.
 
 ## Runtime ABI
 
@@ -361,12 +364,17 @@ not mutate the process wall clock or transfer ownership of any resource.
 
 ## Delivery order
 
-Time is delivered as three independently reviewable changes:
+The original time runtime was delivered as three independently reviewable
+changes:
 
 1. `duration.fl`, its error variants, and pure Flecha boundary tests;
 2. `Instant`, `Timestamp`, the two runtime clock queries, and native plus
    end-to-end clock tests; and
 3. blocking `sleep`, host interruption and range handling, and timing tests.
+
+The v0.4 civil UTC and RFC 3339 layer is a fourth, host-independent change. It
+builds on `Timestamp` without adding a runtime ABI or platform calendar
+dependency.
 
 The clock change does not need sleep, and duration does not need any runtime
 symbol. This keeps portable arithmetic review separate from platform behavior.
@@ -389,6 +397,11 @@ return successfully before its requested monotonic interval, and all new
 symbols link from an installed or relocated release package. Sleep tests use a
 generous upper timeout only to detect hangs; scheduler delay is not a contract
 failure.
+
+Civil tests cover Gregorian century rules, Unix epoch and pre-epoch vectors,
+the supported year endpoints, timestamp round trips, canonical fractional
+formatting, numeric-offset normalization, malformed complete-input rejection,
+and allocation failure during owning-string formatting.
 
 Secure randomness and deterministic generation now follow this gate through
 the contracts in [`random.md`](random.md). Child-process creation, exit status,

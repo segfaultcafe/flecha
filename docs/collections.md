@@ -1,6 +1,6 @@
 # Collection ownership contracts
 
-The exact v0.3 declarations and focused tests are indexed in the
+The current declarations and focused tests are indexed in the
 [standard-library reference](standard_library.md#std-containers-collections).
 
 This document defines the Stage 2 ownership contract for Flecha's growable

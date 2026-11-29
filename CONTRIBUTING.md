@@ -46,7 +46,7 @@ External contributors must work in a personal fork. Pull requests from
 non-maintainers whose source branch belongs to the upstream Flecha repository
 are not accepted.
 
-1. Fork `alexbsec/flecha` on GitHub.
+1. Fork `segfaultcafe/flecha` on GitHub.
 2. Clone your fork and add the upstream repository as a read-only remote.
 3. Create a focused branch from the appropriate base branch in your fork.
 4. Push the branch to your fork.
