@@ -116,13 +116,15 @@ policy are approved.
 ## Release order
 
 1. Merge the remaining 0.4 implementation and documentation work.
-2. Cut the release-preparation branch named by the release process.
+2. Cut `pre/release-0.4.0` from the qualified `master` head and make only
+   release-note, version, or qualification fixes there.
 3. Run `make test-full`, sanitizers, stress/hardening campaigns, and all package
    qualification jobs.
 4. Configure and test Windows and APT signing credentials.
 5. Decide VS Marketplace and Open VSX promotion policy.
-6. Tag and publish `v0.4.0`; let the release workflow build, sign, install, and
-   qualify every artifact.
+6. Fast-forward the canonical `release` branch to the qualified preparation
+   commit, tag that exact commit `v0.4.0`, and publish the GitHub Release. The
+   workflow rejects a tag that does not equal `origin/release`.
 7. Promote the exact qualified hashes to Homebrew, WinGet, MSYS2, APT, and AUR.
 
 Package-manager publication therefore follows the release, but its recipes and

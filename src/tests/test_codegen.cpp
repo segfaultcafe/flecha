@@ -755,6 +755,23 @@ TEST(LlvmCodeGeneratorTests, DoesNotClearTrivialRelocationSource) {
     EXPECT_EQ(ir.find("store i32 0, ptr"), std::string::npos);
 }
 
+TEST(LlvmCodeGeneratorTests, RetainsExtractedStringOwnershipUntilTransfer) {
+    GeneratedSource result = Generate(R"(
+        unsafe string extract(*string storage) {
+            value := __storage_extract(storage, 0);
+            return value;
+        }
+    )");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("storage.extracted.owner"), std::string::npos);
+    EXPECT_NE(ir.find("storage.extracted.value"), std::string::npos);
+    EXPECT_NE(ir.find("flecha_runtime_v1_string_destroy"), std::string::npos);
+}
+
 TEST(LlvmCodeGeneratorTests, AutomaticallyDestroysSafeOwningSlices) {
     GeneratedSource result = Generate(R"(
         own []i32 make() {
