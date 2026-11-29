@@ -24,6 +24,7 @@ HOST_NVIM_CONFIG ?= $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME)/nvim,$(HOME)/.con
 .DEFAULT_GOAL := build
 
 .PHONY: help configure build configure-tests build-tests test test-changed test-full test-plan test-runner-self-test \
+	test-distribution \
 	test-stdlib test-stdlib-one test-stdlib-runtime test-stress \
 	test-stress-campaign test-hardening test-hardening-campaign \
 	test-semantic llvm-poc native-poc native-if-also native-functions \
@@ -40,6 +41,7 @@ help:
 	@echo "  make test-full      Build and execute every test without result caching (CI gate)"
 	@echo "  make test-plan      Explain changed-test selection without executing tests"
 	@echo "  make test-runner-self-test Validate selection, cache invalidation, and runner"
+	@echo "  make test-distribution Validate release-channel metadata generation"
 	@echo "  make test-stdlib    Run Flecha-authored stdlib tests and verify the API reference"
 	@echo "  make test-stdlib-one Run one stdlib test source selected by STDLIB_TEST"
 	@echo "  make test-stdlib-runtime Run native/runtime stdlib fixtures through CTest"
@@ -167,6 +169,10 @@ test-plan:
 
 test-runner-self-test:
 	$(PYTHON) -m unittest discover -s tools -p 'test_test_*.py'
+
+test-distribution:
+	$(PYTHON) -m unittest discover -s tools -p 'test_distribution_*.py'
+	bash -n packaging/install.sh
 
 test-stdlib: build-tests
 	ctest --test-dir $(TEST_BUILD_DIR) --output-on-failure \
