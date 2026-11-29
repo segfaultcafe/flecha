@@ -178,6 +178,69 @@ reports `TimeError.ClockUnavailable` when the host query fails and
 `fromUnixParts` rejects a nanosecond component outside the normalized range.
 Timestamp arithmetic is checked and never consults the current wall clock.
 
+## Civil UTC and RFC 3339
+
+Import `lib::std::time::civil` for host-independent calendar conversion and
+portable timestamp interchange. `CivilDate` and `UtcDateTime` use private
+representations and validated constructors. Their supported proleptic-
+Gregorian range is year 0000 through 9999 using astronomical year numbering.
+Month lengths follow Gregorian leap-year rules: years divisible by four are
+leap years except centuries not divisible by 400. Calendar calculations are
+implemented in Flecha and never consult host calendars, time zones, locales,
+or daylight-saving rules.
+
+```flecha
+(CivilDate, error) CivilDate::fromParts(i32 year, u8 month, u8 day);
+i32 CivilDate::year(&const self);
+u8 CivilDate::month(&const self);
+u8 CivilDate::day(&const self);
+
+(UtcDateTime, error) UtcDateTime::fromParts(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanosecond = 0,
+);
+(UtcDateTime, error) UtcDateTime::fromTimestamp(Timestamp value);
+CivilDate UtcDateTime::date(&const self);
+u8 UtcDateTime::hour(&const self);
+u8 UtcDateTime::minute(&const self);
+u8 UtcDateTime::second(&const self);
+u32 UtcDateTime::nanosecond(&const self);
+(Timestamp, error) UtcDateTime::toTimestamp(&const self);
+```
+
+Civil conversion uses normalized floor-style Unix seconds, so dates before
+1970 round-trip correctly. The supported endpoints are
+`0000-01-01T00:00:00Z` and
+`9999-12-31T23:59:59.999999999Z`. Converting a timestamp outside that range
+reports `TimeError.TimestampOutOfRange`. Constructors report
+`TimeError.InvalidDate`, `InvalidTime`, or `InvalidNanoseconds`; second 60 is
+rejected because Flecha Unix timestamps do not represent leap seconds.
+
+```flecha
+export (Timestamp, error) parse_rfc3339(stringv value);
+export (string, error) format_rfc3339(Timestamp value);
+```
+
+Parsing consumes the complete input and accepts the strict form
+`YYYY-MM-DDTHH:MM:SS[.1-9DIGIT](Z|+HH:MM|-HH:MM)`. Uppercase `T` and `Z` are
+required. Numeric offsets permit hours 00 through 23 and minutes 00 through
+59, then normalize to UTC; normalization outside the supported civil range is
+rejected. Invalid separators, field widths, dates, times, offsets, excess
+fractional precision, trailing input, and leap seconds return typed errors.
+Parsing does not allocate.
+
+Formatting always emits canonical UTC with `Z`. Whole seconds have no decimal
+point. Nonzero nanoseconds emit exactly the digits needed to preserve their
+value, including leading fractional zeroes but excluding unnecessary trailing
+zeroes. Formatting allocates only the returned owning string and reports
+`AllocationError.OutOfMemory`; conversion and validation occur before that
+allocation.
+
 ## Blocking sleep
 
 `sleep` belongs to `std::time::clock` because it is the only initial blocking
@@ -207,6 +270,11 @@ The time modules expose one stable family:
 
 ```flecha
 export error TimeError {
+    InvalidDate,
+    InvalidTime,
+    InvalidFormat,
+    InvalidOffset,
+
     // A seconds-plus-nanoseconds value is not normalized.
     InvalidNanoseconds,
 

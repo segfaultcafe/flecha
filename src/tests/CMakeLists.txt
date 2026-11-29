@@ -1215,6 +1215,20 @@ add_test(NAME StandardLibraryTests.NetworkAddressAllocationFailure
         -DFLECHA_ARRAY_FAIL_CALL=1
         -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 
+add_test(NAME StandardLibraryTests.TimeRfc3339AllocationFailure
+    COMMAND ${CMAKE_COMMAND}
+        -DFLECHA_COMPILER=$<TARGET_FILE:flecha>
+        -DFLECHA_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/time/rfc3339_allocation_failure.fl
+        -DFLECHA_STD=${PROJECT_SOURCE_DIR}/std/src
+        -DFLECHA_HARNESS=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/crashable/string_builder_allocation_failure_harness.cpp
+        -DFLECHA_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/time_rfc3339_allocation_failure
+        -DFLECHA_RUNTIME=$<TARGET_FILE:runtime>
+        -DFLECHA_LINKER=${CMAKE_CXX_COMPILER}
+        -DFLECHA_SANITIZERS=${FLECHA_ENABLE_SANITIZERS}
+        -DFLECHA_STRING_FAIL_CALL=1
+        -DFLECHA_ALLOCATION_SYMBOL=malloc
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_network_socket_address_allocation_failure.cmake)
+
 foreach(failCall IN ITEMS 1 2)
     add_test(NAME StandardLibraryTests.NetworkSocketAddressAllocationFailure.${failCall}
         COMMAND ${CMAKE_COMMAND}

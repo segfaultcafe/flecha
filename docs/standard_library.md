@@ -74,6 +74,7 @@ The [library API rules](library_api_style.md) govern naming and compatibility.
 | `std::text::errors` | Text parse, format, and UTF-8 errors | Stable typed failures for conversion and validation; declaring/propagating them does not allocate or block. | [guide](text.md) | [example/test](../std/src/text/utf8_test.fl) |
 | `std::text::strings` | String building, search, trim, transform, replace, parse, and format | Views borrow input; owning transformations allocate; byte/ASCII semantics are explicit; parsing and formatting return errors. | [guide](text.md) | [example/test](../std/src/text/strings_test.fl) |
 | `std::text::utf8` | UTF-8 validation, boundary inspection, forward/reverse decoding, counting, and encoding | Borrows byte-oriented strings, does not allocate, is deterministic, and reports exact malformed/truncated input errors. | [guide](text.md) | [example/test](../std/src/text/utf8_test.fl) |
+| `std::time::civil` | Proleptic-Gregorian UTC values and strict RFC 3339 interchange | Civil conversion is deterministic and host-independent; parsing does not allocate, while canonical owning text reports allocation failure. | [guide](time.md#civil-utc-and-rfc-3339) | [example/test](../std/src/time/civil_test.fl) |
 | `std::time::clock` | Monotonic instants, wall timestamps, and sleep | Clock reads use host state; sleep blocks; elapsed monotonic durations are stable while wall time and precision are platform-dependent. | [guide](time.md) | [example/test](../std/src/time/clock_test.fl) |
 | `std::time::duration` | Normalized signed time durations | Value operations do not allocate or block; normalization and checked arithmetic are deterministic across targets. | [guide](time.md#duration) | [example/test](../std/src/time/duration_test.fl) |
 | `std::time::errors` | Clock, duration, and sleep errors | Stable overflow, range, and host-clock failures with no hidden fallback behavior. | [guide](time.md#errors) | [example/test](../std/src/time/clock_test.fl) |
@@ -1806,6 +1807,36 @@ export (usize, error) count_code_points(stringv value);
 export ([4]u8, usize, error) encode(u32 codePoint);
 ```
 
+<a id="std-time-civil"></a>
+### `std::time::civil`
+
+Proleptic-Gregorian UTC values and strict RFC 3339 interchange.
+
+Sources: [`std/src/time/civil.fl`](../std/src/time/civil.fl)
+
+```flecha
+export structure CivilDate {
+};
+export structure UtcDateTime {
+};
+export (clock::Timestamp, error) parse_rfc3339(stringv value);
+export (string, error) format_rfc3339(clock::Timestamp value);
+
+// Public methods
+(CivilDate, error) CivilDate::fromParts(i32 year, u8 month, u8 day);
+i32 CivilDate::year(&const self);
+u8 CivilDate::month(&const self);
+u8 CivilDate::day(&const self);
+(UtcDateTime, error) UtcDateTime::fromParts(i32 year, u8 month, u8 day, u8 hour, u8 minute, u8 second, u32 nanosecond = 0,);
+(UtcDateTime, error) UtcDateTime::fromTimestamp(clock::Timestamp value);
+CivilDate UtcDateTime::date(&const self);
+u8 UtcDateTime::hour(&const self);
+u8 UtcDateTime::minute(&const self);
+u8 UtcDateTime::second(&const self);
+u32 UtcDateTime::nanosecond(&const self);
+(clock::Timestamp, error) UtcDateTime::toTimestamp(&const self);
+```
+
 <a id="std-time-clock"></a>
 ### `std::time::clock`
 
@@ -1879,6 +1910,18 @@ Sources: [`std/src/time/errors.fl`](../std/src/time/errors.fl)
 
 ```flecha
 export error TimeError {
+    // A year, month, or day is outside the supported Gregorian calendar.
+    InvalidDate,
+
+    // An hour, minute, second, or leap-second input is invalid.
+    InvalidTime,
+
+    // Text is not a complete strict RFC 3339 date-time.
+    InvalidFormat,
+
+    // A numeric RFC 3339 offset is outside ±23:59.
+    InvalidOffset,
+
     // A seconds-plus-nanoseconds value is not normalized.
     InvalidNanoseconds,
 

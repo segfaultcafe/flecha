@@ -2,6 +2,18 @@ module errors;
 
 // Reports stable time failures independently of platform clocks and wait APIs.
 export error TimeError {
+    // A year, month, or day is outside the supported Gregorian calendar.
+    InvalidDate,
+
+    // An hour, minute, second, or leap-second input is invalid.
+    InvalidTime,
+
+    // Text is not a complete strict RFC 3339 date-time.
+    InvalidFormat,
+
+    // A numeric RFC 3339 offset is outside ±23:59.
+    InvalidOffset,
+
     // A seconds-plus-nanoseconds value is not normalized.
     InvalidNanoseconds,
 
