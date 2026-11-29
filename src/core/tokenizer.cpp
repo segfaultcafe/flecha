@@ -53,6 +53,7 @@ const KeywordMap KEYWORDS = {
     {"quiver", TokenType::Quiver},
     {"extern", TokenType::Extern},
     {"inline", TokenType::Inline},
+    {"noinline", TokenType::NoInline},
     {"comptime", TokenType::Comptime},
     {"return", TokenType::Return},
     {"defer", TokenType::Defer},

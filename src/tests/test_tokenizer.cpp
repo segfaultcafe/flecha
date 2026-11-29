@@ -58,13 +58,14 @@ TEST(TokenizerTests, RecognizesTypeSetKeyword) {
 
 TEST(TokenizerTests, RecognizesFunctionModifiersAndReservedWords) {
     std::vector<Token> tokens = Tokenize(
-        "export quiver extern inline comptime yield peek if else while proceed "
+        "export quiver extern inline noinline comptime yield peek if else while proceed "
         "break "
         "jumpto error const volatile as null true false defer");
 
     const std::vector<TokenType> expected = {
         TokenType::Export,    TokenType::Quiver,   TokenType::Extern,
-        TokenType::Inline,    TokenType::Comptime, TokenType::Yield,
+        TokenType::Inline,    TokenType::NoInline, TokenType::Comptime,
+        TokenType::Yield,
         TokenType::Peek,      TokenType::If,       TokenType::Else,
         TokenType::While,     TokenType::Proceed,  TokenType::Break,
         TokenType::JumpTo,    TokenType::Error,    TokenType::Const,

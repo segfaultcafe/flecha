@@ -1484,6 +1484,7 @@ foreach(case IN ITEMS
         structure_mutations
         algorithms
         algorithms_move_only
+        bulk_append_failure
         move_only_initial_failure
         move_only_push
         move_only_lifecycle
@@ -1495,7 +1496,8 @@ foreach(case IN ITEMS
     set(array_fail_call 0)
     if(case STREQUAL "move_only_initial_failure")
         set(array_fail_call 1)
-    elseif(case STREQUAL "main" OR case STREQUAL "move_only_push")
+    elseif(case STREQUAL "main" OR case STREQUAL "move_only_push" OR
+           case STREQUAL "bulk_append_failure")
         set(array_fail_call 2)
     endif()
     add_test(NAME StandardLibraryTests.SafeArray.${case}
@@ -1511,6 +1513,19 @@ foreach(case IN ITEMS
             -DFLECHA_ARRAY_FAIL_CALL=${array_fail_call}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 endforeach()
+
+find_program(FLECHA_OPT_EXECUTABLE NAMES opt HINTS ${LLVM_TOOLS_BINARY_DIR})
+find_program(FLECHA_PYTHON_EXECUTABLE NAMES python3 python)
+if(FLECHA_OPT_EXECUTABLE AND FLECHA_PYTHON_EXECUTABLE)
+    add_test(NAME StandardLibraryTests.ReservedArrayCodegen
+        COMMAND ${FLECHA_PYTHON_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/verify_reserved_array_codegen.py
+            --compiler $<TARGET_FILE:flecha>
+            --opt ${FLECHA_OPT_EXECUTABLE}
+            --source ${PROJECT_SOURCE_DIR}/benchmarks/performance/flecha/main.fl
+            --std ${PROJECT_SOURCE_DIR}/std/src
+            --output ${CMAKE_CURRENT_BINARY_DIR}/reserved_array_codegen)
+endif()
 
 # Deque hardening uses the allocation-auditing collection harness. Failure
 # cases inject at the initial allocation and at the first growth allocation;

@@ -13,13 +13,8 @@ export structure Array<T> {
 (Array<T>, error) Array<T>::fromSlice([]const T source) {
     res := Array<T>::init();
 
-    err := res.reserve(source.len());
-    if err != none {
-        return (none, err);
-    }
-
-    loop usize index = 0; index < source.len(); index++ {
-        err = res.push(source[index]);
+    unsafe {
+        err := res.inner.append(source);
         if err != none {
             return (none, err);
         }
@@ -46,7 +41,7 @@ error Array<T>::reserve(&self, usize capacity) {
 }
 
 // Appends value, copying a copyable value or consuming a movable value.
-error Array<T>::push(&self, T value) {
+inline error Array<T>::push(&self, T value) {
     unsafe {
         return self->inner.push(value);
     }
@@ -76,29 +71,9 @@ void Array<T>::fill(&self, T value) {
 
 // Appends semantic copies of source, preserving contents on allocation error.
 error Array<T>::append(&self, []const T source) {
-    const usize CURRENT = self->len();
-    const usize ADDED = source.len();
-    const usize REQUIRED = CURRENT + ADDED;
-
-    // unsigned integer overflow condition
-    bool overflow = REQUIRED < CURRENT;
-    if overflow {
-        return AllocationError.OutOfMemory;
+    unsafe {
+        return self->inner.append(source);
     }
-
-    err := self->reserve(REQUIRED);
-    if err != none {
-        return err;
-    }
-
-    loop usize i = 0; i < ADDED; i++ {
-        err = self->push(source[i]);
-        if err != none {
-            return err;
-        }
-    }
-
-    return none;
 }
 
 // Creates an independent semantic copy of the array and its elements.

@@ -65,7 +65,7 @@ unsafe error RawArray<T>::reserve(&self, usize capacity) {
 }
 
 // Appends value into an uninitialized slot, relocating elements during growth.
-unsafe error RawArray<T>::push(&self, T value) {
+inline unsafe error RawArray<T>::push(&self, T value) {
     if self->length == self->storage[:].len() {
         return self->pushWithGrowth(value);
     }
@@ -75,8 +75,28 @@ unsafe error RawArray<T>::push(&self, T value) {
     return none;
 }
 
+// Appends copies after reserving the complete aggregate range. Allocation
+// failure preserves the receiver; successful initialization commits each
+// element immediately so cleanup always sees exactly the live prefix.
+unsafe error RawArray<T>::append(&self, []const T source) {
+    const usize START = self->length;
+    const usize REQUIRED = START + source.len();
+    if REQUIRED < START {
+        return AllocationError.OutOfMemory;
+    }
+    reserveError := self->reserve(REQUIRED);
+    if reserveError != none {
+        return reserveError;
+    }
+    loop usize index = 0; index < source.len(); index++ {
+        __storage_initialize(self->storage, START + index, source[index]);
+        self->length++;
+    }
+    return none;
+}
+
 // Handles the uncommon capacity-exhausted case outside the reserved fast path.
-private unsafe error RawArray<T>::pushWithGrowth(&self, T value) {
+private noinline unsafe error RawArray<T>::pushWithGrowth(&self, T value) {
     err := self->grow();
     if err != none {
         return err;

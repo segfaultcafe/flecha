@@ -162,7 +162,7 @@ u64 rotate_left(u64 value, usize count) {
         }
     );
     output, allocationError :=
-        buffered::BufferedWriter::withCapacity(writer, 257);
+        buffered::BufferedWriter::withCapacity(&writer, 257);
     if allocationError != none {
         return (none, allocationError);
     }

@@ -600,6 +600,7 @@ enum class FunctionModifier : std::uint8_t {
     Export,
     Extern,
     Inline,
+    NoInline,
     Comptime,
     Async,
 };

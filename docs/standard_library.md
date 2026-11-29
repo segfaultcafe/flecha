@@ -196,7 +196,7 @@ export structure Stack<T> {
 usize Array<T>::len(&const self);
 usize Array<T>::capacity(&const self);
 error Array<T>::reserve(&self, usize capacity);
-error Array<T>::push(&self, T value);
+inline error Array<T>::push(&self, T value);
 (usize, bool) Array<T>::indexOf(&const self, T value);
 bool Array<T>::contains(&const self, T value);
 void Array<T>::reverse(&self);
@@ -355,7 +355,8 @@ void RawArray<T>::tear(&self) override;
 usize RawArray<T>::len(&const self);
 usize RawArray<T>::capacity(&const self);
 unsafe error RawArray<T>::reserve(&self, usize capacity);
-unsafe error RawArray<T>::push(&self, T value);
+inline unsafe error RawArray<T>::push(&self, T value);
+unsafe error RawArray<T>::append(&self, []const T source);
 unsafe (T, error) RawArray<T>::get(&const self, usize index);
 unsafe error RawArray<T>::set(&self, usize index, T value);
 unsafe (T, error) RawArray<T>::pop(&self);

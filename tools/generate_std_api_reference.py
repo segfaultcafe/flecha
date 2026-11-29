@@ -202,6 +202,7 @@ def public_methods(source: str, exported_types: set[str]) -> tuple[str, ...]:
                 owner
                 and owner.group(1) in exported_types
                 and not re.search(r"\bprivate\b", compact)
+                and not compact.startswith("quiver ")
                 and not compact.startswith("export ")
             ):
                 methods.append(compact + ";")

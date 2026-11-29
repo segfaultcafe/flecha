@@ -2101,6 +2101,22 @@ TEST(ParserStructureTests, ParsesPrivateFieldsMethodsReceiversAndConstruction) {
     EXPECT_EQ(access.Access(), TokenType::Arrow);
 }
 
+TEST(ParserTests, ParsesInlineFunctionModifier) {
+    DiagnosticBag diagnostics;
+    auto unit = ParseSource(
+        "inline i32 hot(i32 value) { return value; } "
+        "noinline i32 cold(i32 value) { return value; }", diagnostics);
+
+    ASSERT_FALSE(diagnostics.HasErrors());
+    ASSERT_EQ(unit->Declarations().size(), 2u);
+    const auto& function =
+        static_cast<const FunctionDeclaration&>(*unit->Declarations()[0]);
+    EXPECT_TRUE(function.HasModifier(FunctionModifier::Inline));
+    const auto& cold =
+        static_cast<const FunctionDeclaration&>(*unit->Declarations()[1]);
+    EXPECT_TRUE(cold.HasModifier(FunctionModifier::NoInline));
+}
+
 TEST(ParserStructureTests, ParsesSharedTypedStructureFields) {
     DiagnosticBag diagnostics;
     auto unit = ParseSource(R"(

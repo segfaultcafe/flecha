@@ -93,6 +93,22 @@ GeneratedSource Generate(const std::string& source) {
     return result;
 }
 
+TEST(CodeGeneratorTests, MarksInlineFunctionsAlwaysInline) {
+    GeneratedSource result = Generate(
+        "inline i32 hot(i32 value) { return value + 1; } "
+        "noinline i32 cold(i32 value) { return value + 1; } "
+        "i32 main() { return hot(cold(40)); }");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    llvm::Function* hot = result.module->getFunction("hot");
+    ASSERT_NE(hot, nullptr);
+    EXPECT_TRUE(hot->hasFnAttribute(llvm::Attribute::AlwaysInline));
+    llvm::Function* cold = result.module->getFunction("cold");
+    ASSERT_NE(cold, nullptr);
+    EXPECT_TRUE(cold->hasFnAttribute(llvm::Attribute::NoInline));
+}
+
 GeneratedSource GenerateInterfaceFixture(std::string_view name) {
     const std::filesystem::path path =
         std::filesystem::path(FLECHA_INTERFACE_FIXTURE_DIR) / name;
