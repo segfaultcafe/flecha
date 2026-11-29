@@ -1,0 +1,11 @@
+#!/bin/sh
+set -e
+
+for tool in flecha longbow flecha-lsp; do
+    link="/usr/bin/$tool"
+    if [ -L "$link" ] && [ "$(readlink "$link")" = "/opt/flecha/bin/$tool" ]; then
+        rm -f "$link"
+    fi
+done
+
+exit 0

@@ -140,6 +140,7 @@ jobs:
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nsis
             mingw-w64-ucrt-x86_64-llvm
 
       - name: Install LLVM development files (Linux)
@@ -232,8 +233,54 @@ jobs:
           "-DEXECUTABLE_SUFFIX=${{ matrix.suffix }}"
           -P cmake/release_smoke.cmake
 
+      - name: Sign Windows executables
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: |
+          if (!$env:WINDOWS_CODESIGN_PFX_BASE64 -or !$env:WINDOWS_CODESIGN_PASSWORD) {
+            throw 'Configure WINDOWS_CODESIGN_PFX_BASE64 and WINDOWS_CODESIGN_PASSWORD before publishing a release'
+          }
+          $certificate = Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx'
+          [IO.File]::WriteAllBytes(
+            $certificate,
+            [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_BASE64)
+          )
+          $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
+            -Filter signtool.exe -Recurse |
+            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          if (!$signTool) { throw 'signtool.exe was not found' }
+          foreach ($binary in @('flecha.exe', 'longbow.exe', 'flecha-lsp.exe')) {
+            & $signTool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
+              /f $certificate /p $env:WINDOWS_CODESIGN_PASSWORD "build\$binary"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign $binary" }
+          }
+
       - name: Build release archives
         run: cmake --build build --target package
+
+      - name: Sign Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+        run: |
+          $certificate = Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx'
+          $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
+            -Filter signtool.exe -Recurse |
+            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
+          $installers = @(Get-ChildItem build\flecha-*-windows-x86_64.exe)
+          if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
+          & $signTool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
+            /f $certificate /p $env:WINDOWS_CODESIGN_PASSWORD $installers[0].FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to sign Windows installer' }
+
+      - name: Remove Windows signing certificate
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item (Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx') -Force -ErrorAction SilentlyContinue
 
       - name: Verify installed layout
         shell: bash
@@ -254,8 +301,13 @@ jobs:
         shell: bash
         run: |
           cd build
-          cmake -E sha256sum flecha-*.tar.gz flecha-*.zip \
-            > "flecha-${{ matrix.name }}.sha256"
+          shopt -s nullglob
+          assets=(flecha-*.tar.gz flecha-*.zip flecha-*.deb flecha-*-windows-x86_64.exe)
+          if [[ ${#assets[@]} -lt 2 ]]; then
+            echo "Expected release archives and a native package" >&2
+            exit 1
+          fi
+          cmake -E sha256sum "${assets[@]}" > "flecha-${{ matrix.name }}.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -263,6 +315,8 @@ jobs:
           path: |
             build/flecha-*.tar.gz
             build/flecha-*.zip
+            build/flecha-*.deb
+            build/flecha-*-windows-x86_64.exe
             build/flecha-${{ matrix.name }}.sha256
           if-no-files-found: error
 
@@ -322,6 +376,7 @@ jobs:
             name: linux-x86_64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: .deb
             compiler_family: Clang
             compiler_major: 18
             xcode_version: ""
@@ -330,6 +385,7 @@ jobs:
             name: windows-x86_64
             suffix: .exe
             archive_suffix: .zip
+            native_suffix: .exe
             compiler_family: Clang
             compiler_major: 23
             xcode_version: ""
@@ -338,6 +394,7 @@ jobs:
             name: macos-x86_64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: ""
             compiler_family: AppleClang
             compiler_major: 17
             xcode_version: "16.4"
@@ -346,6 +403,7 @@ jobs:
             name: macos-arm64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: ""
             compiler_family: AppleClang
             compiler_major: 17
             xcode_version: "16.4"
@@ -497,6 +555,42 @@ jobs:
             clean-install-smoke/qualification-report.txt
           if-no-files-found: warn
 
+      - name: Install Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=(package/flecha-*.deb)
+          test "${#packages[@]}" -eq 1
+          sudo apt-get install -y "./${packages[0]}"
+          echo "FLECHA_NATIVE_BUNDLE=/opt/flecha" >> "$GITHUB_ENV"
+
+      - name: Install Windows package silently
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem package\flecha-*-windows-x86_64.exe)
+          if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
+          $installRoot = Join-Path $PWD 'native-flecha'
+          $process = Start-Process -FilePath $installers[0].FullName -Wait -PassThru `
+            -ArgumentList @('/S', "/D=$installRoot")
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          "FLECHA_NATIVE_BUNDLE=$installRoot" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Verify native package and language server
+        if: matrix.native_suffix != ''
+        shell: bash
+        run: |
+          cmake \
+            "-DINSTALL_ROOT=$FLECHA_NATIVE_BUNDLE" \
+            "-DEXECUTABLE_SUFFIX=${{ matrix.suffix }}" \
+            -P test-support/verify_bundle.cmake
+          cmake \
+            "-DFLECHA_COMPILER=$FLECHA_NATIVE_BUNDLE/bin/flecha${{ matrix.suffix }}" \
+            "-DFLECHA_LSP=$FLECHA_NATIVE_BUNDLE/bin/flecha-lsp${{ matrix.suffix }}" \
+            "-DTEST_ROOT=$PWD/native-install-lsp" \
+            -P test-support/verify_lsp_stdio.cmake
+
   publish-assets:
     name: Attach bundles to GitHub Release
     needs:
@@ -504,6 +598,8 @@ jobs:
       - build-vscode-extension
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
@@ -514,12 +610,38 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat release-assets/*.sha256 | sort > release-assets/SHA256SUMS
+          cp packaging/install.sh packaging/install.ps1 release-assets/
+          cat release-assets/*.sha256 > release-assets/SHA256SUMS
+          (
+            cd release-assets
+            cmake -E sha256sum install.sh install.ps1 >> SHA256SUMS
+          )
+          sort -u -o release-assets/SHA256SUMS release-assets/SHA256SUMS
+          version="${{ github.event.release.tag_name }}"
+          version="${version#v}"
+          python3 tools/generate_distribution_metadata.py \
+            --version "$version" \
+            --checksums release-assets/SHA256SUMS \
+            --output release-assets/distribution-metadata
+          (
+            cd release-assets
+            cmake -E tar czf \
+              "flecha-distribution-metadata-$version.tar.gz" \
+              --format=gnutar \
+              distribution-metadata
+          )
+          cmake -E sha256sum \
+            "release-assets/flecha-distribution-metadata-$version.tar.gz" \
+            >> release-assets/SHA256SUMS
           gh release upload \
             "${{ github.event.release.tag_name }}" \
             release-assets/*.tar.gz \
             release-assets/*.zip \
+            release-assets/*.deb \
+            release-assets/*.exe \
             release-assets/*.vsix \
+            release-assets/install.sh \
+            release-assets/install.ps1 \
             release-assets/SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" \
             --clobber
