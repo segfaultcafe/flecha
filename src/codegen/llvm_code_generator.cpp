@@ -2661,6 +2661,12 @@ bool LlvmCodeGenerator::DeclareFunctions(
             function = llvm::Function::Create(
                 type, llvm::Function::ExternalLinkage, linkName, *_module);
         ApplyExternAttributes(symbol, *function);
+        if (symbol.Declaration() != nullptr &&
+            symbol.Declaration()->HasModifier(core::FunctionModifier::Inline))
+            function->addFnAttr(llvm::Attribute::AlwaysInline);
+        if (symbol.Declaration() != nullptr &&
+            symbol.Declaration()->HasModifier(core::FunctionModifier::NoInline))
+            function->addFnAttr(llvm::Attribute::NoInline);
         _functions.emplace(&symbol, function);
         // Keep the parameterless Flecha entry signature independent from the C
         // ABI. The wrapper records argc/argv before invoking the source main.

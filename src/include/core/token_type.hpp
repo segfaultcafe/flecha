@@ -106,6 +106,7 @@ enum class TokenType {
     Quiver,
     Extern,
     Inline,
+    NoInline,
     Comptime,
     Return,
     Defer,

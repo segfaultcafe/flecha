@@ -49,6 +49,15 @@ before final executable linking. When the loaded sources contain embedded
 merged into the emitted object.
 `--emit-llvm` writes textual LLVM IR, or prints it when `-o` is omitted.
 
+The `inline` and `noinline` function modifiers are optimization contracts.
+Native lowering marks deliberately small `inline` hot-path wrappers
+`alwaysinline`, while `noinline` keeps a large or cold body out of its caller.
+They do not change typing, ownership, errors, visibility, or runtime behavior;
+correctness must never depend on a backend transformation. The modifiers are
+mutually exclusive by contract. Flecha's collection implementation uses them
+to expose a capacity-proven reserved `Array::push` store while retaining the
+complete fallible growth path as a cold call.
+
 `--root` supplies the source root used by `root::` imports. Each `--lib`
 option maps one `lib::` namespace to a source directory. `--link` adds a native
 object or library when building or testing code containing `extern`

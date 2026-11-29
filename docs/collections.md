@@ -1,6 +1,6 @@
 # Collection ownership contracts
 
-The exact v0.3 declarations and focused tests are indexed in the
+The current declarations and focused tests are indexed in the
 [standard-library reference](standard_library.md#std-containers-collections).
 
 This document defines the Stage 2 ownership contract for Flecha's growable
@@ -127,6 +127,31 @@ allocation succeeds, relocation of the initialized prefix is infallible: each
 element moves once into the replacement, the old slots become non-live, and
 the array commits the replacement storage and capacity. It then releases the
 old allocation without destroying those moved values.
+
+### Reserved and bulk initialization
+
+The public `Array<T>::push` signature and recoverable growth behavior are
+unchanged. Its generated reserved fast path checks `length < capacity`, writes
+one value into the proven spare slot, and commits the new length. Allocation,
+overflow handling, and relocation remain in the cold growth path.
+The `inline` implementation hint lets optimized callers expose that fast path
+without making an unchecked operation public or requiring application unsafe
+code. The generated-code regression test verifies that the reserved benchmark
+contains the direct store and retains exactly one cold call to the complete
+fallible growth path.
+
+`fromSlice` and borrowed-slice `append` calculate and reserve the complete
+destination range once, then initialize the destination prefix directly. Each
+element becomes logically live only after its storage initialization, so
+cleanup always observes exactly the initialized prefix. A reserve failure
+leaves the original allocation, values, length, and order unchanged. These
+copy-only operations still reject move-only element specializations; ordinary
+`push` continues to support move-only values and exactly-once cleanup.
+
+An active source view of the same array prevents calling these mutable methods
+under the normal whole-owner borrow rules. Consequently a source slice cannot
+be invalidated by the reserve step, and no public unchecked or overlapping
+bulk API is exposed.
 
 ## Nested owning collections
 

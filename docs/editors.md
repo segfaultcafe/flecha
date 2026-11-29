@@ -19,7 +19,7 @@ async support; see the [async implementation status](async-design.md).
 ## Visual Studio Code
 
 Download `flecha-language-VERSION.vsix` and `SHA256SUMS` from the matching
-[Flecha GitHub Release](https://github.com/alexbsec/flecha/releases). Verify the
+[Flecha GitHub Release](https://github.com/segfaultcafe/flecha/releases). Verify the
 download against `SHA256SUMS`, then install it on Linux, macOS, or Windows:
 
 ```sh

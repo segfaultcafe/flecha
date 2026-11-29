@@ -1215,6 +1215,20 @@ add_test(NAME StandardLibraryTests.NetworkAddressAllocationFailure
         -DFLECHA_ARRAY_FAIL_CALL=1
         -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 
+add_test(NAME StandardLibraryTests.TimeRfc3339AllocationFailure
+    COMMAND ${CMAKE_COMMAND}
+        -DFLECHA_COMPILER=$<TARGET_FILE:flecha>
+        -DFLECHA_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/time/rfc3339_allocation_failure.fl
+        -DFLECHA_STD=${PROJECT_SOURCE_DIR}/std/src
+        -DFLECHA_HARNESS=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/crashable/string_builder_allocation_failure_harness.cpp
+        -DFLECHA_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/time_rfc3339_allocation_failure
+        -DFLECHA_RUNTIME=$<TARGET_FILE:runtime>
+        -DFLECHA_LINKER=${CMAKE_CXX_COMPILER}
+        -DFLECHA_SANITIZERS=${FLECHA_ENABLE_SANITIZERS}
+        -DFLECHA_STRING_FAIL_CALL=1
+        -DFLECHA_ALLOCATION_SYMBOL=malloc
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_network_socket_address_allocation_failure.cmake)
+
 foreach(failCall IN ITEMS 1 2)
     add_test(NAME StandardLibraryTests.NetworkSocketAddressAllocationFailure.${failCall}
         COMMAND ${CMAKE_COMMAND}
@@ -1304,6 +1318,19 @@ foreach(case IN ITEMS reader_allocation_failure writer_allocation_failure)
             -DFLECHA_ARRAY_FAIL_CALL=1
             -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 endforeach()
+
+add_test(NAME StandardLibraryTests.BufferedIo.record_allocation_failure
+    COMMAND ${CMAKE_COMMAND}
+        -DFLECHA_COMPILER=$<TARGET_FILE:flecha>
+        -DFLECHA_SOURCE=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/buffered_io/record_allocation_failure.fl
+        -DFLECHA_STD=${PROJECT_SOURCE_DIR}/std/src
+        -DFLECHA_HARNESS=${CMAKE_CURRENT_SOURCE_DIR}/fixtures/dynamic_array/harness.cpp
+        -DFLECHA_OUTPUT=${CMAKE_CURRENT_BINARY_DIR}/buffered_io_record_allocation_failure
+        -DFLECHA_RUNTIME=$<TARGET_FILE:runtime>
+        -DFLECHA_LINKER=${CMAKE_CXX_COMPILER}
+        -DFLECHA_SANITIZERS=${FLECHA_ENABLE_SANITIZERS}
+        -DFLECHA_ARRAY_FAIL_CALL=2
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 
 add_test(NAME StandardLibraryTests.Path.join_allocation_failure
     COMMAND ${CMAKE_COMMAND}
@@ -1457,6 +1484,7 @@ foreach(case IN ITEMS
         structure_mutations
         algorithms
         algorithms_move_only
+        bulk_append_failure
         move_only_initial_failure
         move_only_push
         move_only_lifecycle
@@ -1468,7 +1496,8 @@ foreach(case IN ITEMS
     set(array_fail_call 0)
     if(case STREQUAL "move_only_initial_failure")
         set(array_fail_call 1)
-    elseif(case STREQUAL "main" OR case STREQUAL "move_only_push")
+    elseif(case STREQUAL "main" OR case STREQUAL "move_only_push" OR
+           case STREQUAL "bulk_append_failure")
         set(array_fail_call 2)
     endif()
     add_test(NAME StandardLibraryTests.SafeArray.${case}
@@ -1484,6 +1513,19 @@ foreach(case IN ITEMS
             -DFLECHA_ARRAY_FAIL_CALL=${array_fail_call}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_dynamic_array.cmake)
 endforeach()
+
+find_program(FLECHA_OPT_EXECUTABLE NAMES opt HINTS ${LLVM_TOOLS_BINARY_DIR})
+find_program(FLECHA_PYTHON_EXECUTABLE NAMES python3 python)
+if(FLECHA_OPT_EXECUTABLE AND FLECHA_PYTHON_EXECUTABLE)
+    add_test(NAME StandardLibraryTests.ReservedArrayCodegen
+        COMMAND ${FLECHA_PYTHON_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/verify_reserved_array_codegen.py
+            --compiler $<TARGET_FILE:flecha>
+            --opt ${FLECHA_OPT_EXECUTABLE}
+            --source ${PROJECT_SOURCE_DIR}/benchmarks/performance/flecha/main.fl
+            --std ${PROJECT_SOURCE_DIR}/std/src
+            --output ${CMAKE_CURRENT_BINARY_DIR}/reserved_array_codegen)
+endif()
 
 # Deque hardening uses the allocation-auditing collection harness. Failure
 # cases inject at the initial allocation and at the first growth allocation;

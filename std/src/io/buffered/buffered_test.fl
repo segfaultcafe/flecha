@@ -369,6 +369,255 @@ test impossible_read_counts_are_rejected(&testing::UnitTest t) {
     );
 }
 
+test delimiter_reads_cross_fills_and_preserve_empty_records(
+    &testing::UnitTest t
+) {
+    [10]u8 source = [1, 2, 9, 8, 3, 9, 8, 9, 8, 4];
+    [2]u8 delimiter = [9, 8];
+    usize position = 0;
+    reader := stream::Reader::init(
+        [&const source, &position](destination) => {
+            usize count = destination.len();
+            const usize REMAINING = source.len() - position;
+            if count > REMAINING {
+                count = REMAINING;
+            }
+            loop usize index = 0; index < count; index++ {
+                destination[index] = source[position + index];
+            }
+            position = position + count;
+            return (count, none);
+        }
+    );
+    value, allocationError :=
+        buffered::BufferedReader::withCapacity(&reader, 3);
+    asserts::is_true(t, allocationError == none, "reader allocation succeeds");
+    if allocationError != none {
+        return;
+    }
+
+    first, firstTerminated, firstError :=
+        value.readUntil(delimiter[:], 8);
+    second, secondTerminated, secondError :=
+        value.readUntil(delimiter[:], 8);
+    empty, emptyTerminated, emptyError :=
+        value.readUntil(delimiter[:], 8);
+    finalRecord, finalTerminated, finalError :=
+        value.readUntil(delimiter[:], 8);
+    eof, eofTerminated, eofError := value.readUntil(delimiter[:], 8);
+
+    asserts::is_true(
+        t,
+        firstError == none and firstTerminated and first.len() == 4 and
+            first.bytes()[0] == 1 and first.bytes()[2] == 9,
+        "a multi-byte delimiter can cross a refill"
+    );
+    asserts::is_true(
+        t,
+        secondError == none and secondTerminated and second.len() == 3 and
+            second.bytes()[0] == 3,
+        "the next record starts after the included delimiter"
+    );
+    asserts::is_true(
+        t,
+        emptyError == none and emptyTerminated and empty.len() == 2,
+        "consecutive delimiters produce an empty included record"
+    );
+    asserts::is_true(
+        t,
+        finalError == none and !finalTerminated and finalRecord.len() == 1 and
+            finalRecord.bytes()[0] == 4,
+        "EOF returns the final unterminated record"
+    );
+    asserts::is_true(
+        t,
+        eofError == none and !eofTerminated and eof.len() == 0,
+        "clean EOF is an empty unterminated result"
+    );
+}
+
+test line_reads_remove_lf_and_one_preceding_cr(&testing::UnitTest t) {
+    [8]u8 source = ['a', '\r', '\n', '\n', 'b', '\r', 'c', '\n'];
+    usize position = 0;
+    reader := stream::Reader::init(
+        [&const source, &position](destination) => {
+            usize count = destination.len();
+            const usize REMAINING = source.len() - position;
+            if count > REMAINING {
+                count = REMAINING;
+            }
+            loop usize index = 0; index < count; index++ {
+                destination[index] = source[position + index];
+            }
+            position = position + count;
+            return (count, none);
+        }
+    );
+    value, allocationError :=
+        buffered::BufferedReader::withCapacity(&reader, 2);
+    asserts::is_true(t, allocationError == none, "reader allocation succeeds");
+    if allocationError != none {
+        return;
+    }
+
+    first, firstTerminated, firstError := value.readLine(4);
+    empty, emptyTerminated, emptyError := value.readLine(4);
+    third, thirdTerminated, thirdError := value.readLine(5);
+    asserts::is_true(
+        t,
+        firstError == none and firstTerminated and first.len() == 1 and
+            first.bytes()[0] == 97,
+        "CRLF removes both line-ending bytes"
+    );
+    asserts::is_true(
+        t,
+        emptyError == none and emptyTerminated and empty.len() == 0,
+        "a bare LF produces an empty line"
+    );
+    asserts::is_true(
+        t,
+        thirdError == none and thirdTerminated and third.len() == 3 and
+            third.bytes()[1] == 13,
+        "only a CR immediately before LF is removed"
+    );
+}
+
+test bounded_records_preserve_the_unread_suffix_after_limit_failure(
+    &testing::UnitTest t
+) {
+    [4]u8 source = ['a', 'b', 'c', '\n'];
+    usize position = 0;
+    reader := stream::Reader::init(
+        [&const source, &position](destination) => {
+            usize count = destination.len();
+            const usize REMAINING = source.len() - position;
+            if count > REMAINING {
+                count = REMAINING;
+            }
+            loop usize index = 0; index < count; index++ {
+                destination[index] = source[position + index];
+            }
+            position = position + count;
+            return (count, none);
+        }
+    );
+    value, allocationError :=
+        buffered::BufferedReader::withCapacity(&reader, 4);
+    asserts::is_true(t, allocationError == none, "reader allocation succeeds");
+    if allocationError != none {
+        return;
+    }
+
+    partial, terminated, limitError := value.readLine(2);
+    [2]u8 suffix = none;
+    suffixCount, suffixError := value.read(suffix[:]);
+    asserts::is_true(
+        t,
+        limitError == errors::IoError.TooLarge and !terminated and
+            partial.len() == 2 and partial.bytes()[0] == 97 and
+            partial.bytes()[1] == 98,
+        "the limit returns exactly the accepted prefix"
+    );
+    asserts::is_true(
+        t,
+        suffixError == none and suffixCount == 2 and
+            suffix[0] == 99 and suffix[1] == 10,
+        "limit failure leaves unread buffered bytes available"
+    );
+}
+
+test record_reads_return_progress_with_deferred_source_errors(
+    &testing::UnitTest t
+) {
+    reader := stream::Reader::init(
+        [](destination) => {
+            destination[0] = 'x';
+            destination[1] = 'y';
+            return (2, errors::IoError.ReadFailed);
+        }
+    );
+    value, allocationError :=
+        buffered::BufferedReader::withCapacity(&reader, 4);
+    asserts::is_true(t, allocationError == none, "reader allocation succeeds");
+    if allocationError != none {
+        return;
+    }
+
+    partial, terminated, readError := value.readLine(4);
+    asserts::is_true(
+        t,
+        readError == errors::IoError.ReadFailed and !terminated and
+            partial.len() == 2 and partial.bytes()[0] == 120 and
+            partial.bytes()[1] == 121,
+        "progress and the deferred read error are returned together"
+    );
+}
+
+test record_options_exact_limits_and_hostile_counts_are_checked(
+    &testing::UnitTest t
+) {
+    [3]u8 source = [1, 2, 3];
+    usize position = 0;
+    reader := stream::Reader::init(
+        [&const source, &position](destination) => {
+            usize count = destination.len();
+            const usize REMAINING = source.len() - position;
+            if count > REMAINING {
+                count = REMAINING;
+            }
+            loop usize index = 0; index < count; index++ {
+                destination[index] = source[position + index];
+            }
+            position = position + count;
+            return (count, none);
+        }
+    );
+    value, allocationError :=
+        buffered::BufferedReader::withCapacity(&reader, 2);
+    asserts::is_true(t, allocationError == none, "reader allocation succeeds");
+    if allocationError != none {
+        return;
+    }
+
+    [1]u8 delimiter = [9];
+    exact, terminated, exactError := value.readUntil(delimiter[:], 3);
+    [0]u8 emptyDelimiter = none;
+    _, _, optionError := value.readUntil(emptyDelimiter[:], 3);
+    asserts::is_true(
+        t,
+        exactError == none and !terminated and exact.len() == 3,
+        "EOF accepts a final record exactly at the limit"
+    );
+    asserts::is_true(
+        t,
+        optionError == errors::IoError.InvalidOptions,
+        "a delimiter must be nonempty"
+    );
+
+    hostile := stream::Reader::init(
+        [](destination) => {
+            return (destination.len() + 1, none);
+        }
+    );
+    hostileValue, hostileAllocationError :=
+        buffered::BufferedReader::withCapacity(&hostile, 2);
+    asserts::is_true(
+        t,
+        hostileAllocationError == none,
+        "hostile reader allocation succeeds"
+    );
+    if hostileAllocationError == none {
+        partial, found, hostileError :=
+            hostileValue.readUntil(delimiter[:], 3);
+        asserts::is_true(
+            t,
+            hostileError == errors::IoError.ReadFailed and !found and
+                partial.len() == 0,
+            "an impossible source count is rejected before consumption"
+        );
+    }
+}
+
 test small_writes_buffer_until_flush_and_empty_flush_is_a_no_op(
     &testing::UnitTest t
 ) {

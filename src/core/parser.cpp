@@ -85,6 +85,8 @@ bool Parser::StartsTopLevelOnlyDeclaration() const {
         case TokenType::Export:
         case TokenType::Quiver:
         case TokenType::Extern:
+        case TokenType::Inline:
+        case TokenType::NoInline:
         case TokenType::Async:
         case TokenType::Func:
         case TokenType::Once:
@@ -883,10 +885,14 @@ std::unique_ptr<FunctionDeclaration> Parser::ParseFunctionDeclaration(
     std::vector<FunctionModifier> modifiers;
     while (Check(TokenType::Unsafe) || Check(TokenType::Private) ||
            Check(TokenType::Protected) || Check(TokenType::Extern) ||
+           Check(TokenType::Inline) || Check(TokenType::NoInline) ||
            Check(TokenType::Async)) {
         const TokenType modifierToken = Advance().type;
         const auto modifier =
             modifierToken == TokenType::Async     ? FunctionModifier::Async
+            : modifierToken == TokenType::Inline ? FunctionModifier::Inline
+            : modifierToken == TokenType::NoInline
+                ? FunctionModifier::NoInline
             : modifierToken == TokenType::Unsafe  ? FunctionModifier::Unsafe
             : modifierToken == TokenType::Private ? FunctionModifier::Private
             : modifierToken == TokenType::Protected
@@ -908,6 +914,13 @@ std::unique_ptr<FunctionDeclaration> Parser::ParseFunctionDeclaration(
     if (name == nullptr) {
         return nullptr;
     }
+    if (std::find(modifiers.begin(), modifiers.end(), FunctionModifier::Inline) !=
+            modifiers.end() &&
+        std::find(modifiers.begin(), modifiers.end(),
+                  FunctionModifier::NoInline) != modifiers.end())
+        _diagnostics.Report(
+            diagnostics::DiagnosticCode::UnexpectedToken, name->range,
+            "a function cannot be both inline and noinline");
     const auto ownerToken =
         static_cast<std::size_t>(name - _tokens.data()) - tokenStart;
     std::map<std::string, std::string> genericConstraints;
@@ -1684,6 +1697,7 @@ std::unique_ptr<Declaration> Parser::ParseDeclaration() {
     if (callableType) return ParseCallableTypeDeclaration();
     if (StartsType() || Check(TokenType::Unsafe) || Check(TokenType::Private) ||
         Check(TokenType::Protected) || Check(TokenType::Extern) ||
+        Check(TokenType::Inline) || Check(TokenType::NoInline) ||
         Check(TokenType::Async)) {
         return ParseFunctionDeclaration();
     }

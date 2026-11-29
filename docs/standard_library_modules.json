@@ -365,6 +365,13 @@
       "example": "std/src/time/clock_test.fl"
     },
     {
+      "name": "std::time::civil",
+      "summary": "Proleptic-Gregorian UTC values and strict RFC 3339 interchange",
+      "contract": "Civil conversion is deterministic and host-independent; parsing does not allocate, while canonical owning text reports allocation failure.",
+      "reference": "docs/time.md#civil-utc-and-rfc-3339",
+      "example": "std/src/time/civil_test.fl"
+    },
+    {
       "name": "std::time::duration",
       "summary": "Normalized signed time durations",
       "contract": "Value operations do not allocate or block; normalization and checked arithmetic are deterministic across targets.",
