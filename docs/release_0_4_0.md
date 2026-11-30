@@ -28,9 +28,10 @@ server, and editor extension remain one coordinated toolchain release.
   patterns, and stronger recursive cleanup and borrow-origin handling.
 - Reserved arrays and bulk initialization use a checked optimized path while
   retaining fallible growth and strong failure guarantees.
-- Linux receives a `.deb`, Windows receives a signed NSIS `.exe`, and the
+- Linux receives a `.deb`, Windows receives an unsigned NSIS `.exe`, and the
   release produces checksum-derived Homebrew, WinGet, MSYS2, AUR, and APT
-  metadata alongside portable archives and fallback installers.
+  metadata alongside portable archives and fallback installers. Every release
+  asset also receives GitHub build-provenance attestations.
 
 The complete change list is in the [changelog](../CHANGELOG.md). Public
 standard-library declarations are indexed in the
@@ -54,9 +55,17 @@ ranges, linkers, SDKs, and pinned CI packages are documented in the
 Every installation includes `flecha`, `longbow`, and `flecha-lsp`. Downloaded
 artifacts must be verified against the release `SHA256SUMS`.
 
-Windows users can run the signed
-`flecha-0.4.0-windows-x86_64.exe`. Debian and Ubuntu users can install the
-downloaded package with:
+Windows users can run `flecha-0.4.0-windows-x86_64.exe`. The v0.4.0 Windows
+executables and installer are not Authenticode-signed, so SmartScreen may show
+an unrecognized-app warning and managed Windows installations may block them.
+Verify the downloaded installer before running it:
+
+```sh
+gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+  --repo segfaultcafe/flecha
+```
+
+Debian and Ubuntu users can install the downloaded package with:
 
 ```sh
 sudo apt install ./flecha-0.4.0-linux-x86_64.deb
@@ -143,9 +152,9 @@ aliasing and lifetime restrictions still apply.
 The release commit must pass the uncached complete suite, AddressSanitizer and
 UndefinedBehaviorSanitizer, deterministic compiler stress and hardening
 campaigns, standard-library tests, editor packaging, and clean installed
-packages on all four supported targets. The release workflow additionally
-requires Authenticode credentials and refuses to publish an unsigned Windows
-installer.
+packages on all four supported targets. The release workflow publishes the
+qualified Windows artifacts unsigned and generates identity-bound GitHub
+attestations for every final asset and the checksum manifest.
 
 Remaining limitations include:
 
