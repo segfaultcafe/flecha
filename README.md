@@ -31,7 +31,7 @@ The compiler is implemented in modern C++ and currently includes a tokenizer, pa
 - LLVM IR emission and native executable/object generation
 - Human-readable source diagnostics
 - A small package/project workflow through `longbow`
-- Visual Studio Code language-server diagnostics and Neovim syntax support
+- Visual Studio Code and Neovim language-server integration
 
 ## Quick start
 
@@ -56,7 +56,8 @@ in [`docs/toolchains.md`](docs/toolchains.md).
 make build
 ```
 
-The main compiler is written to `build/flecha`; the project tool is written to `build/longbow`.
+The main compiler is written to `build/flecha`, the project tool to
+`build/longbow`, and the language server to `build/src/lsp/flecha-lsp`.
 
 To configure and build directly with CMake:
 
@@ -65,17 +66,52 @@ cmake -S . -B build -G Ninja -DBUILD_TESTING=OFF
 cmake --build build --parallel
 ```
 
-Create relocatable `.tar.gz` and `.zip` release archives with:
+Create the platform's release archives and native package with:
 
 ```sh
 cmake --build build --target package
 ```
 
-The archives contain the Flecha compiler, Longbow, their required shared
-runtime dependencies, the Flecha runtime and standard library, reference
-documentation, and Visual Studio Code and Neovim support.
-See [`docs/release_0_3.md`](docs/release_0_3.md) for the current Linux,
-Windows, and macOS release gates.
+The packages contain the Flecha compiler, Longbow, `flecha-lsp`, their required
+shared runtime dependencies, the Flecha runtime and standard library,
+reference documentation, and Visual Studio Code and Neovim support.
+See the [`0.4.0 release notes`](docs/release_0_4_0.md) for supported targets,
+installation, migration, and release qualification.
+
+### Install Flecha 0.4.0
+
+The Windows installer and Debian package install `flecha`, `longbow`, and
+`flecha-lsp` together. Download them from the
+[Flecha 0.4.0 release](https://github.com/segfaultcafe/flecha/releases/tag/v0.4.0)
+and verify `SHA256SUMS` or the GitHub build-provenance attestation before
+installation:
+
+```text
+flecha-0.4.0-windows-x86_64.exe
+flecha-0.4.0-linux-x86_64.deb
+```
+
+Flecha 0.4.0 Windows artifacts are not Authenticode-signed, so Windows
+SmartScreen may display an unrecognized-app warning. Verify a downloaded asset
+with GitHub CLI before running it:
+
+```sh
+gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+  --repo segfaultcafe/flecha
+```
+
+Linux and macOS can use the checksum-verifying fallback installer:
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSLO \
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.sh
+sh install.sh
+```
+
+The qualified release is also prepared for Homebrew, WinGet, MSYS2 UCRT64,
+the Flecha APT repository, and the `flecha-bin` AUR package. See the
+[`distribution guide`](docs/distribution.md) for package-manager commands,
+portable archives, signing, and promotion status.
 
 ### Docker sandbox
 
@@ -101,7 +137,8 @@ code --install-extension flecha-language-VERSION.vsix
 ```
 
 Compiler archives contain the Neovim plugin under
-`share/flecha/editors/neovim`. See the
+`share/flecha/editors/neovim`; it starts the bundled language server
+automatically when the tools remain discoverable. See the
 [`editor installation guide`](docs/editors.md) for Neovim commands, checksums,
 upgrades, uninstalling, and packaging the VS Code extension from a checkout.
 
@@ -118,7 +155,7 @@ build/flecha build examples/hello.fl -o build/hello
 The example prints:
 
 ```text
-Flecha v0.3: 42
+Flecha v0.4: 42
 ```
 
 The compiler also supports explicit output stages:
@@ -152,7 +189,7 @@ i32 main() {
         total = total + value;
     }
 
-    stdout("Flecha v0.3: ");
+    stdout("Flecha v0.4: ");
     stdoutln(total);
     return 0;
 }
@@ -244,11 +281,23 @@ cache behavior, archives, and the registry protocol.
 
 ## Testing
 
-Configure and run the complete test suite with:
+During development, build and validate the affected tests with:
+
+```sh
+make test-changed
+```
+
+Validate the complete suite, reusing eligible local successful results, with:
 
 ```sh
 make test
 ```
+
+Use `make test-full` for a complete uncached integration run, as CI does before
+merge. Tests run with four workers by default (`TEST_JOBS=2` lowers the limit).
+`make test-plan` explains selection; `make test-runner-self-test` checks the
+runner itself. See [the test runner guide](docs/test_runner.md) for selection,
+cache invalidation, logs, and measurements.
 
 Useful focused targets include:
 
@@ -315,12 +364,29 @@ Makefile                Convenient build, test, and example targets
 - [`docs/release_0_3_1.md`](docs/release_0_3_1.md) — v0.3.1 JSON slice bug-fix notes
 - [`docs/release_0_3_2.md`](docs/release_0_3_2.md) — v0.3.2 analyzer protocol and correctness fixes
 - [`docs/release_0_3_3.md`](docs/release_0_3_3.md) — v0.3.3 Longbow development-toolchain compatibility fix
-- [`docs/standard_library.md`](docs/standard_library.md) — complete v0.3 public module and declaration index
+- [`docs/release_0_4_0.md`](docs/release_0_4_0.md) — v0.4.0 release, installation, migration, and limitations
+- [`docs/distribution.md`](docs/distribution.md) — native packages, fallback installers, signing, and channel promotion
+- [`docs/standard_library.md`](docs/standard_library.md) — generated public module and declaration index
 - [`docs/toolchains.md`](docs/toolchains.md) — supported compiler, LLVM, linker, SDK, and CI versions
 - [`docs/semantic_analysis.md`](docs/semantic_analysis.md) — name binding, types, scopes, and analysis pipeline
 - [`docs/llvm_codegen.md`](docs/llvm_codegen.md) — current LLVM backend scope and limitations
 - [`docs/modules.md`](docs/modules.md) — current modules, imports, and package libraries
-- [`docs/decorations.md`](docs/decorations.md) — declarative decoration metadata and the JSON derivation proof of concept
+- [`docs/decorations.md`](docs/decorations.md) — typed decoration contracts and library-defined JSON behaviors
+- [`docs/interfaces-v0.4.md`](docs/interfaces-v0.4.md) — implemented v0.4
+  signature-only interfaces, composition, conformance, and dispatch
+- [`docs/IFG/IFG_2026_0001.txt`](docs/IFG/IFG_2026_0001.txt) — accepted v0.4
+  Namespace Attachment for organizing logical modules across physical
+  submodule folders
+- [`docs/behaviors-v0.4.md`](docs/behaviors-v0.4.md) — accepted v0.4 typed
+  decoration behaviors that derive interface implementations
+- [`docs/IFG/IFG_2026_0006.txt`](docs/IFG/IFG_2026_0006.txt) — accepted v0.4
+  contract and completion criteria for typed decorations and behaviors
+- [`docs/IFG/IFG_2026_0007.txt`](docs/IFG/IFG_2026_0007.txt) — accepted v0.4
+  scoped, single-threaded async contract and release gate
+- [`docs/async-design.md`](docs/async-design.md) — async foundation guide:
+  selected syntax, task execution, high-/low-level model, and open decisions
+- [`docs/IFG/IFG_2026_0000.txt`](docs/IFG/IFG_2026_0000.txt) — the 2026 reader
+  and process for the Idiomatic Flecha Guideline RFC series
 - [`docs/module_composition.md`](docs/module_composition.md) — corrected 0.2.1 logical-module model
 - [`docs/memory_safety_invariants.md`](docs/memory_safety_invariants.md) — normative safety properties and the concurrency gate
 - [`docs/memory_model.md`](docs/memory_model.md) — memory model proposal and implementation status
@@ -363,7 +429,7 @@ Pull requests run unit and native tests, sanitizers, editor checks, VSIX
 packaging, and cross-platform package smoke tests. Publishing a GitHub Release
 with a matching semantic version tag builds and attaches the
 Linux, Windows, and macOS bundles plus the Visual Studio Code extension. See the
-[`0.1 release automation guide`](docs/release_0_1.md#automation).
+[`distribution and release guide`](docs/distribution.md#release-order).
 
 The working tree may contain experimental language work, so changes should preserve existing diagnostics, examples, and test fixtures unless the behavior change is intentional and documented.
 

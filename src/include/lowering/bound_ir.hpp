@@ -5,10 +5,12 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "core/token_type.hpp"
+#include "lowering/interface_layout.hpp"
 #include "semantic/symbol.hpp"
 #include "source/source_range.hpp"
 
@@ -37,6 +39,7 @@ enum class BoundNodeKind {
     ArrayElementExpression,
     ArrayLengthExpression,
     SliceDataExpression,
+    OwnedSliceOperationExpression,
     LiteralExpression,
     DirectExpression,
     MoveExpression,
@@ -51,7 +54,9 @@ enum class BoundNodeKind {
     FloatingConstantExpression,
     OverflowingArithmeticExpression,
     AssignmentExpression,
+    TryExpression,
     CallExpression,
+    InterfaceCallExpression,
     IndirectCallExpression,
     AllocationExpression,
     StringViewOperationExpression,
@@ -67,6 +72,8 @@ enum class StringViewOperation {
     Copy,
     Data,
 };
+
+enum class OwnedSliceOperation { Capacity, Clear, Append };
 
 class BoundNode {
    public:
@@ -323,6 +330,36 @@ class BoundSliceDataExpression final : public BoundExpression {
 
    private:
     std::unique_ptr<BoundExpression> _receiver;
+};
+
+class BoundOwnedSliceOperationExpression final : public BoundExpression {
+   public:
+    BoundOwnedSliceOperationExpression(
+        source::SourceRange range, semantic::SemanticType type,
+        OwnedSliceOperation operation,
+        std::unique_ptr<BoundExpression> receiver,
+        std::unique_ptr<BoundExpression> value = nullptr,
+        bool conditionalTransfer = false)
+        : BoundExpression(range, type),
+          _operation(operation),
+          _receiver(std::move(receiver)),
+          _value(std::move(value)),
+          _conditionalTransfer(conditionalTransfer) {}
+    [[nodiscard]] BoundNodeKind Kind() const override {
+        return BoundNodeKind::OwnedSliceOperationExpression;
+    }
+    [[nodiscard]] OwnedSliceOperation Operation() const { return _operation; }
+    [[nodiscard]] const BoundExpression& Receiver() const { return *_receiver; }
+    [[nodiscard]] const BoundExpression* Value() const { return _value.get(); }
+    [[nodiscard]] bool ConditionalTransfer() const {
+        return _conditionalTransfer;
+    }
+
+   private:
+    OwnedSliceOperation _operation;
+    std::unique_ptr<BoundExpression> _receiver;
+    std::unique_ptr<BoundExpression> _value;
+    bool _conditionalTransfer;
 };
 
 class BoundDereferenceExpression final : public BoundPlaceExpression {
@@ -675,6 +712,40 @@ class BoundCallExpression final : public BoundExpression {
     std::vector<std::unique_ptr<BoundExpression>> _arguments;
 };
 
+class BoundInterfaceCallExpression final : public BoundExpression {
+   public:
+    BoundInterfaceCallExpression(
+        source::SourceRange range, const semantic::MethodContract& contract,
+        std::unique_ptr<BoundExpression> receiver,
+        std::vector<std::unique_ptr<BoundExpression>> arguments,
+        std::optional<semantic::VariadicShape> variadicShape = std::nullopt)
+        : BoundExpression(range, contract.result.WithoutConst()),
+          _contract(contract),
+          _receiver(std::move(receiver)),
+          _arguments(std::move(arguments)),
+          _variadicShape(std::move(variadicShape)) {}
+    [[nodiscard]] BoundNodeKind Kind() const override {
+        return BoundNodeKind::InterfaceCallExpression;
+    }
+    [[nodiscard]] const semantic::MethodContract& Contract() const {
+        return _contract;
+    }
+    [[nodiscard]] const BoundExpression& Receiver() const { return *_receiver; }
+    [[nodiscard]] const std::vector<std::unique_ptr<BoundExpression>>&
+    Arguments() const {
+        return _arguments;
+    }
+    [[nodiscard]] const semantic::VariadicShape* Shape() const {
+        return _variadicShape ? &*_variadicShape : nullptr;
+    }
+
+   private:
+    const semantic::MethodContract& _contract;
+    std::unique_ptr<BoundExpression> _receiver;
+    std::vector<std::unique_ptr<BoundExpression>> _arguments;
+    std::optional<semantic::VariadicShape> _variadicShape;
+};
+
 class BoundIndirectCallExpression final : public BoundExpression {
    public:
     BoundIndirectCallExpression(
@@ -741,6 +812,33 @@ class BoundBlockStatement final : public BoundStatement {
 
    private:
     std::vector<std::unique_ptr<BoundStatement>> _statements;
+};
+
+class BoundTryExpression final : public BoundExpression {
+   public:
+    BoundTryExpression(source::SourceRange range, semantic::SemanticType type,
+                       std::unique_ptr<BoundExpression> operand,
+                       const semantic::VariableSymbol* peekVariable = nullptr,
+                       std::unique_ptr<BoundBlockStatement> peekBody = nullptr)
+        : BoundExpression(range, type),
+          _operand(std::move(operand)),
+          _peekVariable(peekVariable),
+          _peekBody(std::move(peekBody)) {}
+    [[nodiscard]] BoundNodeKind Kind() const override {
+        return BoundNodeKind::TryExpression;
+    }
+    [[nodiscard]] const BoundExpression& Operand() const { return *_operand; }
+    [[nodiscard]] const semantic::VariableSymbol* PeekVariable() const {
+        return _peekVariable;
+    }
+    [[nodiscard]] const BoundBlockStatement* PeekBody() const {
+        return _peekBody.get();
+    }
+
+   private:
+    std::unique_ptr<BoundExpression> _operand;
+    const semantic::VariableSymbol* _peekVariable;
+    std::unique_ptr<BoundBlockStatement> _peekBody;
 };
 
 class BoundVariableDeclarationStatement final : public BoundStatement {
@@ -974,10 +1072,32 @@ struct BoundForeignSource final {
 
 class BoundProgram final {
    public:
-    explicit BoundProgram(std::vector<std::unique_ptr<BoundFunction>> functions,
-                          std::vector<BoundForeignSource> foreignSources = {})
+    explicit BoundProgram(
+        std::vector<std::unique_ptr<BoundFunction>> functions,
+        std::vector<BoundForeignSource> foreignSources = {},
+        std::vector<InterfaceTablePlan> interfaceTables = {},
+        std::vector<InterfaceTableLayout> interfaceLayouts = {},
+        std::unordered_map<const semantic::MethodContract*,
+                           std::vector<semantic::VariadicShape>>
+            interfaceVariadicShapes = {},
+        std::unordered_map<const semantic::FunctionSymbol*,
+                           const semantic::FunctionSymbol*>
+            variadicTargets = {},
+        std::unordered_map<
+            const semantic::FunctionSymbol*,
+            std::unordered_map<std::string, const semantic::FunctionSymbol*>>
+            interfaceVariadicShapeTargets = {},
+        std::vector<std::pair<source::SourceRange, source::SourceRange>>
+            sourceOrigins = {})
         : _functions(std::move(functions)),
-          _foreignSources(std::move(foreignSources)) {}
+          _foreignSources(std::move(foreignSources)),
+          _interfaceTables(std::move(interfaceTables)),
+          _interfaceLayouts(std::move(interfaceLayouts)),
+          _interfaceVariadicShapes(std::move(interfaceVariadicShapes)),
+          _variadicTargets(std::move(variadicTargets)),
+          _interfaceVariadicShapeTargets(
+              std::move(interfaceVariadicShapeTargets)),
+          _sourceOrigins(std::move(sourceOrigins)) {}
     BoundProgram(const BoundProgram&) = delete;
     BoundProgram& operator=(const BoundProgram&) = delete;
     BoundProgram(BoundProgram&&) = default;
@@ -990,10 +1110,50 @@ class BoundProgram final {
         const {
         return _foreignSources;
     }
+    [[nodiscard]] const std::vector<InterfaceTablePlan>& InterfaceTables()
+        const {
+        return _interfaceTables;
+    }
+    [[nodiscard]] const std::vector<InterfaceTableLayout>& InterfaceLayouts()
+        const {
+        return _interfaceLayouts;
+    }
+    [[nodiscard]] const auto& InterfaceVariadicShapes() const {
+        return _interfaceVariadicShapes;
+    }
+    [[nodiscard]] const auto& VariadicTargets() const {
+        return _variadicTargets;
+    }
+    [[nodiscard]] const auto& InterfaceVariadicShapeTargets() const {
+        return _interfaceVariadicShapeTargets;
+    }
+    [[nodiscard]] source::SourceRange SourceOrigin(
+        source::SourceRange range) const {
+        for (const auto& [expansion, original] : _sourceOrigins)
+            if (expansion.start.file == range.start.file &&
+                expansion.start.offset <= range.start.offset &&
+                range.start.offset < expansion.end.offset)
+                return original;
+        return range;
+    }
 
    private:
     std::vector<std::unique_ptr<BoundFunction>> _functions;
     std::vector<BoundForeignSource> _foreignSources;
+    std::vector<InterfaceTablePlan> _interfaceTables;
+    std::vector<InterfaceTableLayout> _interfaceLayouts;
+    std::unordered_map<const semantic::MethodContract*,
+                       std::vector<semantic::VariadicShape>>
+        _interfaceVariadicShapes;
+    std::unordered_map<const semantic::FunctionSymbol*,
+                       const semantic::FunctionSymbol*>
+        _variadicTargets;
+    std::unordered_map<
+        const semantic::FunctionSymbol*,
+        std::unordered_map<std::string, const semantic::FunctionSymbol*>>
+        _interfaceVariadicShapeTargets;
+    std::vector<std::pair<source::SourceRange, source::SourceRange>>
+        _sourceOrigins;
 };
 
 }  // namespace flecha::lowering

@@ -1,0 +1,20 @@
+module rfc3339_allocation_failure;
+
+@imports
+    :: lib::std::time::civil
+    :: lib::std::time::clock;
+
+quiver extern unsafe void string_builder_begin_allocation_failure();
+
+i32 main() {
+    timestamp, createError := clock::Timestamp::fromUnixParts(0, 0);
+    if createError != none {
+        return 1;
+    }
+    unsafe { string_builder_begin_allocation_failure(); }
+    text, formatError := civil::format_rfc3339(timestamp);
+    if formatError != AllocationError.OutOfMemory or text != "" {
+        return 2;
+    }
+    return 42;
+}

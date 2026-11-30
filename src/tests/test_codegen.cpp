@@ -1,16 +1,22 @@
 #include <gtest/gtest.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <algorithm>
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "codegen/llvm_code_generator.hpp"
@@ -87,12 +93,133 @@ GeneratedSource Generate(const std::string& source) {
     return result;
 }
 
+TEST(CodeGeneratorTests, MarksInlineFunctionsAlwaysInline) {
+    GeneratedSource result = Generate(
+        "inline i32 hot(i32 value) { return value + 1; } "
+        "noinline i32 cold(i32 value) { return value + 1; } "
+        "i32 main() { return hot(cold(40)); }");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    llvm::Function* hot = result.module->getFunction("hot");
+    ASSERT_NE(hot, nullptr);
+    EXPECT_TRUE(hot->hasFnAttribute(llvm::Attribute::AlwaysInline));
+    llvm::Function* cold = result.module->getFunction("cold");
+    ASSERT_NE(cold, nullptr);
+    EXPECT_TRUE(cold->hasFnAttribute(llvm::Attribute::NoInline));
+}
+
+GeneratedSource GenerateInterfaceFixture(std::string_view name) {
+    const std::filesystem::path path =
+        std::filesystem::path(FLECHA_INTERFACE_FIXTURE_DIR) / name;
+    std::ifstream stream(path);
+    if (!stream)
+        throw std::runtime_error("could not open interface fixture '" +
+                                 path.string() + "'");
+    return Generate(std::string(std::istreambuf_iterator<char>(stream), {}));
+}
+
 std::string ModuleText(const llvm::Module& module) {
     std::string text;
     llvm::raw_string_ostream output(text);
     module.print(output, nullptr);
     output.flush();
     return text;
+}
+
+void CollectInterfaceTableEntries(llvm::Constant* value,
+                                  std::vector<llvm::Constant*>& entries) {
+    if (auto* structure = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+        for (llvm::Value* field : structure->operand_values())
+            CollectInterfaceTableEntries(llvm::cast<llvm::Constant>(field),
+                                         entries);
+        return;
+    }
+    entries.push_back(value);
+}
+
+llvm::Function* AdapterTarget(llvm::Function& adapter) {
+    for (llvm::BasicBlock& block : adapter)
+        for (llvm::Instruction& instruction : block)
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+                return call->getCalledFunction();
+    return nullptr;
+}
+
+bool InterfaceTableValueCalls(llvm::Constant* value,
+                              std::string_view targetName) {
+    std::vector<llvm::Constant*> entries;
+    CollectInterfaceTableEntries(value, entries);
+    for (llvm::Constant* entry : entries) {
+        auto* adapter = llvm::dyn_cast<llvm::Function>(entry);
+        if (adapter == nullptr) continue;
+        llvm::Function* target = AdapterTarget(*adapter);
+        if (target != nullptr &&
+            target->getName() ==
+                llvm::StringRef(targetName.data(), targetName.size()))
+            return true;
+    }
+    return false;
+}
+
+bool InterfaceTableCalls(llvm::GlobalVariable& table,
+                         std::string_view targetName) {
+    return InterfaceTableValueCalls(table.getInitializer(), targetName);
+}
+
+std::vector<llvm::InsertValueInst*> InterfaceReferences(
+    llvm::Function& function) {
+    std::vector<llvm::InsertValueInst*> result;
+    for (llvm::BasicBlock& block : function)
+        for (llvm::Instruction& instruction : block) {
+            auto* insert = llvm::dyn_cast<llvm::InsertValueInst>(&instruction);
+            auto* type =
+                insert == nullptr
+                    ? nullptr
+                    : llvm::dyn_cast<llvm::StructType>(insert->getType());
+            if (type != nullptr && type->getNumElements() == 2 &&
+                type->getElementType(0)->isPointerTy() &&
+                type->getElementType(1)->isPointerTy() &&
+                insert->getNumIndices() == 1 && *insert->idx_begin() == 1)
+                result.push_back(insert);
+        }
+    return result;
+}
+
+llvm::Value* InterfaceReferenceDataValue(llvm::InsertValueInst& reference) {
+    auto* data =
+        llvm::dyn_cast<llvm::InsertValueInst>(reference.getAggregateOperand());
+    return data == nullptr ? nullptr : data->getInsertedValueOperand();
+}
+
+std::pair<llvm::GlobalVariable*, std::int64_t> GlobalTableAndOffset(
+    llvm::Value* value, const llvm::DataLayout& layout) {
+    if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(value))
+        return {global, 0};
+    auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+    if (gep == nullptr) return {nullptr, 0};
+    llvm::APInt offset(layout.getIndexSizeInBits(0), 0, true);
+    if (!gep->accumulateConstantOffset(layout, offset)) return {nullptr, 0};
+    auto* global =
+        llvm::dyn_cast<llvm::GlobalVariable>(gep->getPointerOperand());
+    return {global, offset.getSExtValue()};
+}
+
+std::optional<std::int64_t> DynamicTableAdjustment(
+    llvm::Value* value, const llvm::DataLayout& layout) {
+    auto* gep = llvm::dyn_cast<llvm::GEPOperator>(value);
+    if (gep == nullptr) return std::nullopt;
+    llvm::APInt offset(layout.getIndexSizeInBits(0), 0, true);
+    if (!gep->accumulateConstantOffset(layout, offset)) return std::nullopt;
+    return offset.getSExtValue();
+}
+
+std::vector<llvm::CallBase*> IndirectCalls(llvm::Function& function) {
+    std::vector<llvm::CallBase*> result;
+    for (llvm::Instruction& instruction : llvm::instructions(function))
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+            if (call->getCalledFunction() == nullptr) result.push_back(call);
+    return result;
 }
 
 }  // namespace
@@ -194,11 +321,15 @@ TEST(NativeCompilerTests, CapturesForwardedProcessArguments) {
     std::filesystem::remove(executablePath);
 }
 
-TEST(NativeCompilerTests, InlinesModuleConstantExpressions) {
+TEST(NativeCompilerTests, InlinesModuleConstantExpressionsAndArrayLengths) {
     GeneratedSource result = Generate(R"(
         const i32 BASE = 20;
         const i32 ANSWER = BASE * 2 + 2;
-        i32 main() { return ANSWER; }
+        const usize PARTS = 2;
+        i32 main() {
+            [PARTS]i32 values = [ANSWER / 2; PARTS];
+            return values[0] + values[1];
+        }
     )");
     for (const auto& diagnostic : result.diagnostics.Diagnostics())
         ADD_FAILURE() << diagnostic.message;
@@ -213,6 +344,40 @@ TEST(NativeCompilerTests, InlinesModuleConstantExpressions) {
     ASSERT_TRUE(compiler.Ready()) << compiler.Error();
     ASSERT_TRUE(compiler.BuildExecutable(
         *result.boundProgram, "module_constant_test", executablePath.string()))
+        << compiler.Error();
+    const std::string executablePathText = executablePath.string();
+    const llvm::StringRef arguments[] = {executablePathText};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
+    std::filesystem::remove(executablePath);
+}
+
+TEST(NativeCompilerTests, KeepsNamespaceAttachmentWordsContextual) {
+    GeneratedSource result = Generate(R"(
+        const i32 under = 20;
+        const i32 namespace = 22;
+        i32 local_names() {
+            i32 under = 20;
+            i32 namespace = 22;
+            return under + namespace;
+        }
+        i32 main() {
+            if under + namespace != 42 { return 1; }
+            return local_names();
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    const std::filesystem::path executablePath =
+        std::filesystem::temp_directory_path() /
+        "flecha_contextual_namespace_attachment_words_test";
+    std::filesystem::remove(executablePath);
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(
+        *result.boundProgram, "contextual_words_test", executablePath.string()))
         << compiler.Error();
     const std::string executablePathText = executablePath.string();
     const llvm::StringRef arguments[] = {executablePathText};
@@ -327,6 +492,36 @@ TEST(LlvmCodeGeneratorTests, EmitsUniformCallableValuesAndIndirectCalls) {
     EXPECT_NE(ir.find("call i32 %function.invoke(ptr %function.environment"),
               std::string::npos);
     EXPECT_NE(ir.find("twice.$callable"), std::string::npos);
+}
+
+TEST(LlvmCodeGeneratorTests, ChecksEmptyOnceCallablesBeforeInvocation) {
+    GeneratedSource result = Generate(R"(
+        once func Action(i32) => (i32);
+        i32 side_effect() { return 1; }
+        i32 invoke(Action action) { return action(side_effect()); }
+        i32 main() {
+            Action action = none;
+            if action == none { return 42; }
+            return invoke(action);
+        }
+    )");
+
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("function.present"), std::string::npos);
+    EXPECT_NE(ir.find("function.empty"), std::string::npos);
+    EXPECT_NE(ir.find("called an empty once callable"), std::string::npos);
+    EXPECT_NE(ir.find("@flecha_runtime_v1_crash"), std::string::npos);
+    EXPECT_NE(ir.find("function.empty.equal"), std::string::npos);
+    const std::size_t presenceCheck = ir.find("br i1 %function.present");
+    const std::size_t argumentCall = ir.find("call i32 @side_effect()");
+    ASSERT_NE(presenceCheck, std::string::npos);
+    ASSERT_NE(argumentCall, std::string::npos);
+    EXPECT_LT(presenceCheck, argumentCall);
 }
 
 TEST(LlvmCodeGeneratorTests, EmitsGenericCallableSpecializationsWithSameAbi) {
@@ -560,6 +755,23 @@ TEST(LlvmCodeGeneratorTests, DoesNotClearTrivialRelocationSource) {
     EXPECT_EQ(ir.find("store i32 0, ptr"), std::string::npos);
 }
 
+TEST(LlvmCodeGeneratorTests, RetainsExtractedStringOwnershipUntilTransfer) {
+    GeneratedSource result = Generate(R"(
+        unsafe string extract(*string storage) {
+            value := __storage_extract(storage, 0);
+            return value;
+        }
+    )");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("storage.extracted.owner"), std::string::npos);
+    EXPECT_NE(ir.find("storage.extracted.value"), std::string::npos);
+    EXPECT_NE(ir.find("flecha_runtime_v1_string_destroy"), std::string::npos);
+}
+
 TEST(LlvmCodeGeneratorTests, AutomaticallyDestroysSafeOwningSlices) {
     GeneratedSource result = Generate(R"(
         own []i32 make() {
@@ -618,6 +830,160 @@ TEST(LlvmCodeGeneratorTests, InitializesAndDestroysOwningStringSlices) {
               std::string::npos);
 }
 
+TEST(LlvmCodeGeneratorTests, EmitsFixedCapacityOwningSliceAppend) {
+    GeneratedSource result = Generate(R"(
+        error append(own []i32 values) {
+            values.clear();
+            return values.append(42);
+        }
+        i32 main!() {
+            values := new<own []i32>!(1);
+            if values.capacity() == 1 { return 42; }
+            return 1;
+        }
+    )");
+
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("allocation.capacity"), std::string::npos);
+    EXPECT_NE(ir.find("append.success"), std::string::npos);
+    EXPECT_NE(ir.find("append.full"), std::string::npos);
+    EXPECT_NE(ir.find(".flecha.error.SliceError"), std::string::npos);
+
+    llvm::Function* append = result.module->getFunction("append");
+    ASSERT_NE(append, nullptr);
+    for (llvm::Instruction& instruction : llvm::instructions(append)) {
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (call == nullptr || call->getCalledFunction() == nullptr) continue;
+        EXPECT_NE(call->getCalledFunction()->getName(),
+                  "flecha_runtime_v1_alloc_array");
+    }
+}
+
+TEST(NativeCompilerTests, RunsFixedCapacityOwningSliceAppend) {
+    GeneratedSource result = Generate(R"(
+        i32 main!() {
+            values := new<own []i32>!(3);
+            if values.len() != 3 or values.capacity() != 3 { return 1; }
+            values[1] = 99;
+            values.clear();
+            if values.len() != 0 or values.capacity() != 3 { return 2; }
+            if values.append(0) != none or values.append(7) != none or
+                values.append(0) != none {
+                return 3;
+            }
+            if values.len() != 3 or values[0] != 0 or values[1] != 7 or
+                values[2] != 0 {
+                return 4;
+            }
+            if values.append(9) != SliceError.Full or values.len() != 3 or
+                values[0] != 0 or values[1] != 7 or values[2] != 0 {
+                return 5;
+            }
+
+            empty := new<own []i32>!(0);
+            empty.clear();
+            if empty.append(1) != SliceError.Full or empty.len() != 0 or
+                empty.capacity() != 0 {
+                return 6;
+            }
+
+            children := new<own []own []i32>!(1);
+            children.clear();
+            child := new<own []i32>!(1);
+            child[0] = 42;
+            if children.append(child) != none or child.len() != 0 or
+                children.len() != 1 or children[0][0] != 42 {
+                return 7;
+            }
+            rejected := new<own []i32>!(1);
+            rejected[0] = 17;
+            if children.append(rejected) != SliceError.Full or
+                rejected.len() != 1 or rejected[0] != 17 or
+                children[0][0] != 42 {
+                return 8;
+            }
+            return 42;
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    const std::filesystem::path executablePath =
+        std::filesystem::temp_directory_path() /
+        "flecha_owning_slice_append_test";
+    std::filesystem::remove(executablePath);
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
+                                         "owning_slice_append_test",
+                                         executablePath.string()))
+        << compiler.Error();
+    const std::string executablePathText = executablePath.string();
+    const llvm::StringRef arguments[] = {executablePathText};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
+    std::filesystem::remove(executablePath);
+}
+
+TEST(NativeCompilerTests, RunsOwningSliceOperationsThroughCheckedReferences) {
+    GeneratedSource result = Generate(R"(
+        error refill(&own []i32 values) {
+            values->clear();
+            if values->capacity() != 2 { return SliceError.Full; }
+            if values->append(20) != none { return SliceError.Full; }
+            return values->append(22);
+        }
+        usize capacity(&const own []i32 values) {
+            return values->capacity();
+        }
+        error add_child(&own []own []i32 values, own []i32 child) {
+            return values->append(child);
+        }
+        i32 main!() {
+            values := new<own []i32>!(2);
+            if refill(&values) != none { return 1; }
+            if capacity(&values) != 2 or values.len() != 2 {
+                return 2;
+            }
+
+            children := new<own []own []i32>!(1);
+            children.clear();
+            child := new<own []i32>!(1);
+            child[0] = 42;
+            if add_child(&children, child) != none or
+                children.len() != 1 or children[0][0] != 42 {
+                return 3;
+            }
+            return values[0] + values[1];
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    const std::filesystem::path executablePath =
+        std::filesystem::temp_directory_path() /
+        "flecha_borrowed_owning_slice_test";
+    std::filesystem::remove(executablePath);
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
+                                         "borrowed_owning_slice_test",
+                                         executablePath.string()))
+        << compiler.Error();
+    const std::string executablePathText = executablePath.string();
+    const llvm::StringRef arguments[] = {executablePathText};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
+    std::filesystem::remove(executablePath);
+}
+
 TEST(NativeCompilerTests, RunsOwningStringSlicesAcrossMovesAndFailures) {
     GeneratedSource result = Generate(R"(
         own []string make() {
@@ -670,6 +1036,59 @@ TEST(NativeCompilerTests, RunsOwningStringSlicesAcrossMovesAndFailures) {
                                          executablePath.string()))
         << compiler.Error();
 
+    const std::string executablePathText = executablePath.string();
+    const llvm::StringRef arguments[] = {executablePathText};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
+    std::filesystem::remove(executablePath);
+}
+
+TEST(NativeCompilerTests, RunsManagedSliceReturnsThroughInterfaces) {
+    GeneratedSource result = Generate(R"(
+        interface Encode {
+            (own []u8, error) encode(&const self) default;
+            (own []u8, error) custom(&const self) virtual;
+        };
+        (own []u8, error) Encode::encode(&const self) {
+            bytes, err := new<own []u8>(1);
+            if err != none { return (none, err); }
+            bytes[0] = 21;
+            return (bytes, none);
+        }
+        structure Item << Encode {};
+        (own []u8, error) Item::custom(&const self) override {
+            bytes, err := new<own []u8>(1);
+            if err != none { return (none, err); }
+            bytes[0] = 21;
+            return (bytes, none);
+        }
+        i32 inspect(&const Encode value) {
+            first, a := value->encode();
+            if a != none { return 1; }
+            second, b := value->custom();
+            if b != none { return 2; }
+            x := first[:];
+            y := second[:];
+            return x[0].cast<i32> + y[0].cast<i32>;
+        }
+        i32 main() {
+            item := Item::init();
+            return inspect(&item);
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    const std::filesystem::path executablePath =
+        std::filesystem::temp_directory_path() /
+        "flecha_native_interface_managed_return_test";
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
+                                         "interface_managed_return_test",
+                                         executablePath.string()))
+        << compiler.Error();
     const std::string executablePathText = executablePath.string();
     const llvm::StringRef arguments[] = {executablePathText};
     EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
@@ -836,641 +1255,6 @@ TEST(NativeCompilerTests, RunsFieldsAndMethodsWithTheSameName) {
     ASSERT_TRUE(compiler.Ready()) << compiler.Error();
     ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
                                          "native_field_method_name_test",
-                                         executablePath.string()))
-        << compiler.Error();
-    const std::string executablePathText = executablePath.string();
-    const llvm::StringRef arguments[] = {executablePathText};
-    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
-    std::filesystem::remove(executablePath);
-}
-
-TEST(NativeCompilerTests, RunsGeneratedJsonWriterMethods) {
-    GeneratedSource result = Generate(R"(
-        decoration json;
-
-        structure Writer { i32 trace; };
-        Writer Writer::init() override {
-            return build Writer { self.trace = 0; };
-        }
-        error Writer::beginObject(&self) {
-            self->trace = self->trace * 10 + 1;
-            return none;
-        }
-        error Writer::endObject(&self) {
-            self->trace = self->trace * 10 + 3;
-            return none;
-        }
-        error Writer::key(&self, stringv name) {
-            self->trace = self->trace * 10 + 2;
-            return none;
-        }
-        error Writer::write(&self, i32 value) {
-            self->trace = self->trace * 10 + value;
-            return none;
-        }
-        (own []u8, error) Writer::finish(&const self) {
-            output, err := new<own []u8>(1);
-            if err != none { return (none, err); }
-            if self->trace == 1243 {
-                output[0] = 42;
-            } else {
-                output[0] = 2;
-            }
-            return (output, none);
-        }
-
-        @json(structure)
-        structure Response { i32 value; };
-
-        i32 main() {
-            response := Response::init();
-            response.value = 4;
-
-            writer := Writer::init();
-            if response.writeJson(&writer) != none { return 1; }
-            direct, directError := writer.finish();
-            if directError != none or direct.len() != 1 or direct[0] != 42 {
-                return 2;
-            }
-
-            output, err := response.json();
-            if err != none or output.len() != 1 { return 3; }
-            return output[0].cast<i32>;
-        }
-    )");
-    for (const auto& diagnostic : result.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-    ASSERT_FALSE(result.diagnostics.HasErrors());
-    ASSERT_NE(result.boundProgram, nullptr);
-
-    const std::filesystem::path executablePath =
-        std::filesystem::temp_directory_path() /
-        "flecha_native_generated_json_writer_test";
-    std::filesystem::remove(executablePath);
-    NativeCompiler compiler;
-    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
-    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
-                                         "generated_json_writer_test",
-                                         executablePath.string()))
-        << compiler.Error();
-    const std::string executablePathText = executablePath.string();
-    const llvm::StringRef arguments[] = {executablePathText};
-    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
-    std::filesystem::remove(executablePath);
-}
-
-TEST(NativeCompilerTests, RunsGeneratedJsonReaderMethods) {
-    GeneratedSource result = Generate(R"(
-        decoration json;
-        error TestError { Invalid, }
-
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-
-        structure Reader { i32 stage; };
-        Reader Reader::init([]const u8 source) override {
-            return build Reader { self.stage = 0; };
-        }
-        error Reader::beginObject(&self) { return none; }
-        (bool, error) Reader::nextObjectField(&self) {
-            if self->stage == 0 {
-                self->stage = 1;
-                return (true, none);
-            }
-            return (false, none);
-        }
-        bool Reader::keyIs(&const self, stringv expected) {
-            return expected == "value";
-        }
-        error Reader::read(&self, &i32 output) {
-            *output = 42;
-            self->stage = 2;
-            return none;
-        }
-        error Reader::skipValue(&self) { return none; }
-        error Reader::finish(&self) {
-            if self->stage == 2 { return none; }
-            return TestError.Invalid;
-        }
-
-        @json(structure)
-        structure Response { i32 value; };
-        Response Response::init(i32 initial) override {
-            return build Response { self.value = initial; };
-        }
-
-        i32 main() {
-            response, err := Response::fromJson("{}".cast<[]const u8>);
-            if err != none { return 1; }
-            return response.value;
-        }
-    )");
-    for (const auto& diagnostic : result.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-    ASSERT_FALSE(result.diagnostics.HasErrors());
-    ASSERT_NE(result.boundProgram, nullptr);
-
-    const std::filesystem::path executablePath =
-        std::filesystem::temp_directory_path() /
-        "flecha_native_generated_json_reader_test";
-    std::filesystem::remove(executablePath);
-    NativeCompiler compiler;
-    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
-    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
-                                         "generated_json_reader_test",
-                                         executablePath.string()))
-        << compiler.Error();
-    const std::string executablePathText = executablePath.string();
-    const llvm::StringRef arguments[] = {executablePathText};
-    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
-    std::filesystem::remove(executablePath);
-}
-
-TEST(NativeCompilerTests, RoundTripsGeneratedJsonOwningStringSlices) {
-    GeneratedSource result = Generate(R"(
-        decoration json;
-        error TestError { Invalid, }
-
-        structure Writer { i32 stage; };
-        Writer Writer::init() override {
-            return build Writer { self.stage = 0; };
-        }
-        error Writer::beginObject(&self) {
-            if self->stage != 0 { return TestError.Invalid; }
-            self->stage = 1;
-            return none;
-        }
-        error Writer::key(&self, stringv name) {
-            if self->stage != 1 or name != "foo" {
-                return TestError.Invalid;
-            }
-            self->stage = 2;
-            return none;
-        }
-        error Writer::beginArray(&self) {
-            if self->stage != 2 { return TestError.Invalid; }
-            self->stage = 3;
-            return none;
-        }
-        error Writer::write(&self, string value) {
-            if self->stage == 3 and value == "bar" {
-                self->stage = 4;
-                return none;
-            }
-            if self->stage == 4 and value == "top" {
-                self->stage = 5;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        error Writer::endArray(&self) {
-            if self->stage != 3 and self->stage != 5 {
-                return TestError.Invalid;
-            }
-            self->stage = 6;
-            return none;
-        }
-        error Writer::endObject(&self) {
-            if self->stage != 6 { return TestError.Invalid; }
-            self->stage = 7;
-            return none;
-        }
-        (own []u8, error) Writer::finish(&const self) {
-            output, err := new<own []u8>(1);
-            if err != none { return (none, err); }
-            output[0] = 2;
-            if self->stage == 7 { output[0] = 42; }
-            return (output, none);
-        }
-
-        structure Reader { i32 stage; bool empty; bool fail; };
-        Reader Reader::init([]const u8 source) override {
-            return build Reader {
-                self.stage = 0;
-                self.empty = source.len() == 0;
-                self.fail = source.len() == 2;
-            };
-        }
-        error Reader::beginObject(&self) {
-            if self->stage != 0 { return TestError.Invalid; }
-            self->stage = 1;
-            return none;
-        }
-        (bool, error) Reader::nextObjectField(&self) {
-            if self->stage == 1 {
-                self->stage = 2;
-                return (true, none);
-            }
-            if self->stage == 8 { return (false, none); }
-            return (false, TestError.Invalid);
-        }
-        bool Reader::keyIs(&const self, stringv expected) {
-            return expected == "foo";
-        }
-        error Reader::beginArray(&self) {
-            if self->stage != 2 { return TestError.Invalid; }
-            self->stage = 3;
-            return none;
-        }
-        (bool, error) Reader::nextArrayElement(&self) {
-            if self->stage == 3 and self->empty {
-                self->stage = 8;
-                return (false, none);
-            }
-            if self->stage == 3 {
-                self->stage = 4;
-                return (true, none);
-            }
-            if self->stage == 5 {
-                self->stage = 6;
-                return (true, none);
-            }
-            if self->stage == 7 {
-                self->stage = 8;
-                return (false, none);
-            }
-            return (false, TestError.Invalid);
-        }
-        (string, error) Reader::readString(&self) {
-            if self->stage == 4 {
-                self->stage = 5;
-                return ("bar", none);
-            }
-            if self->stage == 6 {
-                if self->fail { return (none, TestError.Invalid); }
-                self->stage = 7;
-                return ("top", none);
-            }
-            return (none, TestError.Invalid);
-        }
-        error Reader::skipValue(&self) { return TestError.Invalid; }
-        error Reader::finish(&self) {
-            if self->stage == 8 { return none; }
-            return TestError.Invalid;
-        }
-
-        @json(structure)
-        structure Payload { own []string foo; };
-
-        i32 main() {
-            payload, err := Payload::fromJson("x".cast<[]const u8>);
-            if err != none or payload.foo.len() != 2 or
-                payload.foo[0] != "bar" or payload.foo[1] != "top" {
-                return 1;
-            }
-
-            output, writeError := payload.json();
-            if writeError != none or output.len() != 1 or output[0] != 42 {
-                return 2;
-            }
-            roundTrip, roundError := Payload::fromJson(output[:]);
-            if roundError != none or roundTrip.foo.len() != 2 or
-                roundTrip.foo[0] != "bar" or roundTrip.foo[1] != "top" {
-                return 3;
-            }
-
-            empty, emptyError := Payload::fromJson("".cast<[]const u8>);
-            if emptyError != none or empty.foo.len() != 0 { return 4; }
-            emptyOutput, emptyWriteError := empty.json();
-            if emptyWriteError != none or emptyOutput.len() != 1 or
-                emptyOutput[0] != 42 {
-                return 5;
-            }
-            failed, parseError :=
-                Payload::fromJson("xx".cast<[]const u8>);
-            if parseError == none { return 6; }
-            return 42;
-        }
-    )");
-    for (const auto& diagnostic : result.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-    ASSERT_FALSE(result.diagnostics.HasErrors());
-    ASSERT_NE(result.boundProgram, nullptr);
-
-    const std::filesystem::path executablePath =
-        std::filesystem::temp_directory_path() /
-        "flecha_native_generated_json_string_slices_test";
-    std::filesystem::remove(executablePath);
-    NativeCompiler compiler;
-    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
-    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
-                                         "generated_json_string_slices_test",
-                                         executablePath.string()))
-        << compiler.Error();
-    const std::string executablePathText = executablePath.string();
-    const llvm::StringRef arguments[] = {executablePathText};
-    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
-    std::filesystem::remove(executablePath);
-}
-
-TEST(NativeCompilerTests, RoundTripsJsonSlicesOfDecoratedStructures) {
-    GeneratedSource result = Generate(R"(
-        decoration json;
-        error TestError { Invalid, }
-
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::beginArray(&self) { return none; }
-        error Writer::endArray(&self) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            output, err := new<own []u8>(1);
-            if err != none { return (none, err); }
-            output[0] = 42;
-            return (output, none);
-        }
-
-        structure Reader { i32 stage; };
-        Reader Reader::init([]const u8 source) override {
-            return build Reader { self.stage = 0; };
-        }
-        error Reader::beginObject(&self) {
-            if self->stage == 0 {
-                self->stage = 1;
-                return none;
-            }
-            if self->stage == 4 {
-                self->stage = 5;
-                return none;
-            }
-            if self->stage == 9 {
-                self->stage = 10;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        (bool, error) Reader::nextObjectField(&self) {
-            if self->stage == 1 {
-                self->stage = 2;
-                return (true, none);
-            }
-            if self->stage == 5 {
-                self->stage = 6;
-                return (true, none);
-            }
-            if self->stage == 7 {
-                self->stage = 8;
-                return (false, none);
-            }
-            if self->stage == 10 {
-                self->stage = 11;
-                return (true, none);
-            }
-            if self->stage == 12 {
-                self->stage = 13;
-                return (false, none);
-            }
-            if self->stage == 14 {
-                self->stage = 15;
-                return (false, none);
-            }
-            return (false, TestError.Invalid);
-        }
-        bool Reader::keyIs(&const self, stringv expected) { return true; }
-        error Reader::beginArray(&self) {
-            if self->stage != 2 { return TestError.Invalid; }
-            self->stage = 3;
-            return none;
-        }
-        (bool, error) Reader::nextArrayElement(&self) {
-            if self->stage == 3 {
-                self->stage = 4;
-                return (true, none);
-            }
-            if self->stage == 8 {
-                self->stage = 9;
-                return (true, none);
-            }
-            if self->stage == 13 {
-                self->stage = 14;
-                return (false, none);
-            }
-            return (false, TestError.Invalid);
-        }
-        error Reader::read(&self, &i32 output) {
-            if self->stage == 6 {
-                *output = 20;
-                self->stage = 7;
-                return none;
-            }
-            if self->stage == 11 {
-                *output = 22;
-                self->stage = 12;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        error Reader::skipValue(&self) { return TestError.Invalid; }
-        error Reader::finish(&self) {
-            if self->stage == 15 { return none; }
-            return TestError.Invalid;
-        }
-
-        @json(structure)
-        structure Item { i32 value; };
-
-        @json(structure)
-        structure Payload { own []Item items; };
-
-        i32 main() {
-            payload, err := Payload::fromJson("x".cast<[]const u8>);
-            if err != none or payload.items.len() != 2 or
-                payload.items[0].value != 20 or
-                payload.items[1].value != 22 {
-                return 1;
-            }
-            output, writeError := payload.json();
-            if writeError != none or output.len() != 1 { return 2; }
-            return output[0].cast<i32>;
-        }
-    )");
-    for (const auto& diagnostic : result.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-    ASSERT_FALSE(result.diagnostics.HasErrors());
-    ASSERT_NE(result.boundProgram, nullptr);
-
-    const std::filesystem::path executablePath =
-        std::filesystem::temp_directory_path() /
-        "flecha_native_generated_json_structure_slices_test";
-    std::filesystem::remove(executablePath);
-    NativeCompiler compiler;
-    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
-    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
-                                         "generated_json_structure_slices_test",
-                                         executablePath.string()))
-        << compiler.Error();
-    const std::string executablePathText = executablePath.string();
-    const llvm::StringRef arguments[] = {executablePathText};
-    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
-    std::filesystem::remove(executablePath);
-}
-
-TEST(NativeCompilerTests, RoundTripsNestedGeneratedJsonOwningSlices) {
-    GeneratedSource result = Generate(R"(
-        decoration json;
-        error TestError { Invalid, }
-
-        structure Writer { i32 stage; };
-        Writer Writer::init() override {
-            return build Writer { self.stage = 0; };
-        }
-        error Writer::beginObject(&self) {
-            if self->stage != 0 { return TestError.Invalid; }
-            self->stage = 1;
-            return none;
-        }
-        error Writer::key(&self, stringv name) {
-            if self->stage != 1 or name != "values" {
-                return TestError.Invalid;
-            }
-            self->stage = 2;
-            return none;
-        }
-        error Writer::beginArray(&self) {
-            if self->stage == 2 {
-                self->stage = 3;
-                return none;
-            }
-            if self->stage == 3 {
-                self->stage = 4;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        error Writer::write(&self, i32 value) {
-            if self->stage != 4 or value != 42 {
-                return TestError.Invalid;
-            }
-            self->stage = 5;
-            return none;
-        }
-        error Writer::endArray(&self) {
-            if self->stage == 5 {
-                self->stage = 6;
-                return none;
-            }
-            if self->stage == 6 {
-                self->stage = 7;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        error Writer::endObject(&self) {
-            if self->stage != 7 { return TestError.Invalid; }
-            self->stage = 8;
-            return none;
-        }
-        (own []u8, error) Writer::finish(&const self) {
-            output, err := new<own []u8>(1);
-            if err != none { return (none, err); }
-            output[0] = 1;
-            if self->stage == 8 { output[0] = 42; }
-            return (output, none);
-        }
-
-        structure Reader { i32 stage; };
-        Reader Reader::init([]const u8 source) override {
-            return build Reader { self.stage = 0; };
-        }
-        error Reader::beginObject(&self) {
-            if self->stage != 0 { return TestError.Invalid; }
-            self->stage = 1;
-            return none;
-        }
-        (bool, error) Reader::nextObjectField(&self) {
-            if self->stage == 1 {
-                self->stage = 2;
-                return (true, none);
-            }
-            if self->stage == 9 {
-                self->stage = 10;
-                return (false, none);
-            }
-            return (false, TestError.Invalid);
-        }
-        bool Reader::keyIs(&const self, stringv expected) {
-            return expected == "values";
-        }
-        error Reader::beginArray(&self) {
-            if self->stage == 2 {
-                self->stage = 3;
-                return none;
-            }
-            if self->stage == 4 {
-                self->stage = 5;
-                return none;
-            }
-            return TestError.Invalid;
-        }
-        (bool, error) Reader::nextArrayElement(&self) {
-            if self->stage == 3 {
-                self->stage = 4;
-                return (true, none);
-            }
-            if self->stage == 5 {
-                self->stage = 6;
-                return (true, none);
-            }
-            if self->stage == 7 {
-                self->stage = 8;
-                return (false, none);
-            }
-            if self->stage == 8 {
-                self->stage = 9;
-                return (false, none);
-            }
-            return (false, TestError.Invalid);
-        }
-        error Reader::read(&self, &i32 output) {
-            if self->stage != 6 { return TestError.Invalid; }
-            *output = 42;
-            self->stage = 7;
-            return none;
-        }
-        error Reader::skipValue(&self) { return TestError.Invalid; }
-        error Reader::finish(&self) {
-            if self->stage == 10 { return none; }
-            return TestError.Invalid;
-        }
-
-        @json(structure)
-        structure Payload { own []own []i32 values; };
-
-        i32 main() {
-            payload, err := Payload::fromJson("x".cast<[]const u8>);
-            if err != none or payload.values.len() != 1 or
-                payload.values[0].len() != 1 or
-                payload.values[0][0] != 42 {
-                return 1;
-            }
-            output, writeError := payload.json();
-            if writeError != none or output.len() != 1 { return 2; }
-            return output[0].cast<i32>;
-        }
-    )");
-    for (const auto& diagnostic : result.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-    ASSERT_FALSE(result.diagnostics.HasErrors());
-    ASSERT_NE(result.boundProgram, nullptr);
-
-    const std::filesystem::path executablePath =
-        std::filesystem::temp_directory_path() /
-        "flecha_native_generated_json_nested_slices_test";
-    std::filesystem::remove(executablePath);
-    NativeCompiler compiler;
-    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
-    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
-                                         "generated_json_nested_slices_test",
                                          executablePath.string()))
         << compiler.Error();
     const std::string executablePathText = executablePath.string();
@@ -1749,7 +1533,7 @@ TEST(LlvmCodeGeneratorTests, EmitsCheckedStringViewOperations) {
     ASSERT_NE(result.module, nullptr) << result.generator->Error();
     EXPECT_TRUE(VerifyModule(*result.module).empty());
     const std::string ir = ModuleText(*result.module);
-    EXPECT_NE(ir.find("@flecha_runtime_v1_string_view_at"), std::string::npos);
+    EXPECT_NE(ir.find("@flecha_runtime_v1_bounds_error"), std::string::npos);
     EXPECT_NE(ir.find("@flecha_runtime_v1_string_view_check_substr"),
               std::string::npos);
     EXPECT_NE(ir.find("getelementptr inbounds i8"), std::string::npos);
@@ -2333,6 +2117,7 @@ TEST(NativeCompilerTests, RunsOnceCallablesAndConsumesOwnedCaptures) {
     GeneratedSource result = Generate(R"(
         once func Action() => (i32);
         unsafe once func UnsafeAction() => (i32);
+        structure Handler { Action action; };
 
         structure Token { *i32 tears; i32 value; };
         unsafe Token Token::init(*i32 tears, i32 value) override {
@@ -2373,7 +2158,12 @@ TEST(NativeCompilerTests, RunsOnceCallablesAndConsumesOwnedCaptures) {
                 return value;
             };
             Action direct = answer;
-            return release() + direct() + tears - 2;
+            Action empty = none;
+            if empty != none or direct == none { return 5; }
+            Handler handler = none;
+            if handler.action != none { return 6; }
+            empty = answer;
+            return release() + direct() + empty() + tears - 24;
         }
     )");
     for (const auto& diagnostic : result.diagnostics.Diagnostics())
@@ -3784,6 +3574,76 @@ TEST(NativeCompilerTests, RunsDeferredIndirectAndMemberCalls) {
     std::filesystem::remove(executablePath);
 }
 
+TEST(NativeCompilerTests, DestroysRecursiveOwnedSlicesInReverseElementOrder) {
+    GeneratedSource result = Generate(R"(
+        structure Node {
+            *i32 log; i32 id; string label; own []Node children;
+        };
+        void Node::tear(&self) override {
+            unsafe {
+                if self->log != none { *self->log = *self->log * 10 + self->id; }
+            }
+        }
+        structure Left { *i32 log; own []Right children; };
+        structure Right { *i32 log; own []Left children; };
+        void Left::tear(&self) override {
+            unsafe { if self->log != none { *self->log = *self->log * 10 + 5; } }
+        }
+        void Right::tear(&self) override {
+            unsafe { if self->log != none { *self->log = *self->log * 10 + 6; } }
+        }
+        i32 main() {
+            i32 log = 0;
+            unsafe {
+                {
+                    root := Node::init();
+                    root.log = &raw log; root.id = 1; root.label = "root";
+                    children, err := new<own []Node>(2);
+                    if err != none { return 1; }
+                    children[0].log = &raw log; children[0].id = 2;
+                    children[1].log = &raw log; children[1].id = 3;
+                    grandchildren, nestedErr := new<own []Node>(1);
+                    if nestedErr != none { return 2; }
+                    grandchildren[0].log = &raw log; grandchildren[0].id = 4;
+                    grandchildren[0].label = "leaf";
+                    children[1].children = grandchildren;
+                    root.children = children;
+                }
+                if log != 1342 { return 3; }
+                log = 0;
+                {
+                    root := Left::init(); root.log = &raw log;
+                    children, err := new<own []Right>(1);
+                    if err != none { return 4; }
+                    children[0].log = &raw log;
+                    grandchildren, nestedErr := new<own []Left>(1);
+                    if nestedErr != none { return 5; }
+                    grandchildren[0].log = &raw log;
+                    children[0].children = grandchildren;
+                    root.children = children;
+                }
+                if log != 565 { return 6; }
+            }
+            return 42;
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    const auto path = std::filesystem::temp_directory_path() /
+                      "flecha_recursive_owned_slice_cleanup";
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
+                                         "recursive_owned_slice_cleanup",
+                                         path.string())) << compiler.Error();
+    const std::string executable = path.string();
+    const llvm::StringRef arguments[] = {executable};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executable, arguments), 42);
+    std::filesystem::remove(path);
+}
+
 TEST(NativeCompilerTests, ZeroLengthMoveOnlyRepeatsDestroyTheirInitializer) {
     GeneratedSource result = Generate(R"(
         structure Box { *i32 tears; };
@@ -4109,6 +3969,745 @@ TEST(CodeGeneratorTests, EmitsCheckedReferencesAsAddressesAndReborrowingCalls) {
     EXPECT_NE(ir.find("mul i8"), std::string::npos);
 }
 
+TEST(CodeGeneratorTests, EmitsInterfaceReferencesAsTwoPointerBorrows) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_interface_references.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+
+    llvm::Function* mutableRelay =
+        result.module->getFunction("relayMutableReference");
+    llvm::Function* constRelay =
+        result.module->getFunction("relayConstReference");
+    ASSERT_NE(mutableRelay, nullptr);
+    ASSERT_NE(constRelay, nullptr);
+    ASSERT_EQ(mutableRelay->arg_size(), 1);
+    ASSERT_EQ(constRelay->arg_size(), 1);
+
+    auto* referenceType =
+        llvm::dyn_cast<llvm::StructType>(mutableRelay->getReturnType());
+    ASSERT_NE(referenceType, nullptr);
+    ASSERT_EQ(referenceType->getNumElements(), 2);
+    EXPECT_TRUE(referenceType->getElementType(0)->isPointerTy());
+    EXPECT_TRUE(referenceType->getElementType(1)->isPointerTy());
+    EXPECT_EQ(mutableRelay->getArg(0)->getType(), referenceType);
+    EXPECT_EQ(constRelay->getReturnType(), referenceType);
+    EXPECT_EQ(constRelay->getArg(0)->getType(), referenceType);
+
+    llvm::StructType* fields = llvm::StructType::getTypeByName(
+        result.module->getContext(), "flecha.InterfaceReferenceFields");
+    ASSERT_NE(fields, nullptr);
+    ASSERT_EQ(fields->getNumElements(), 2);
+    EXPECT_EQ(fields->getElementType(0), referenceType);
+    EXPECT_EQ(fields->getElementType(1), referenceType);
+
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_EQ(ir.find("flecha_runtime_v1_alloc"), std::string::npos);
+    EXPECT_EQ(ir.find("flecha_runtime_v1_free"), std::string::npos);
+    EXPECT_EQ(ir.find("destroy"), std::string::npos);
+    EXPECT_EQ(ir.find("inttoptr"), std::string::npos);
+    EXPECT_EQ(ir.find("ptrtoint"), std::string::npos);
+    EXPECT_EQ(ir.find("interface.dispatch"), std::string::npos);
+    EXPECT_EQ(ir.find("interface.thunk"), std::string::npos);
+}
+
+TEST(CodeGeneratorTests, EmitsOneAlignedEmptyInterfaceTableSentinel) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_interface_references.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    LlvmCodeGenerator generator;
+    generator.ConfigureTarget("i386-unknown-linux-gnu",
+                              llvm::DataLayout("e-p:32:32"));
+    std::unique_ptr<llvm::Module> module =
+        generator.Generate(*result.boundProgram, "interface_sentinel_test");
+    ASSERT_NE(module, nullptr) << generator.Error();
+    llvm::GlobalVariable* sentinel =
+        module->getNamedGlobal("__flecha_empty_interface_table");
+    ASSERT_NE(sentinel, nullptr);
+    EXPECT_TRUE(sentinel->isConstant());
+    EXPECT_TRUE(sentinel->hasGlobalUnnamedAddr());
+    EXPECT_EQ(sentinel->getLinkage(), llvm::GlobalValue::LinkOnceODRLinkage);
+    EXPECT_TRUE(sentinel->getValueType()->isIntegerTy(8));
+    EXPECT_TRUE(sentinel->getType()->isPointerTy());
+    auto* initializer =
+        llvm::dyn_cast<llvm::ConstantInt>(sentinel->getInitializer());
+    ASSERT_NE(initializer, nullptr);
+    EXPECT_TRUE(initializer->isZero());
+    ASSERT_TRUE(sentinel->getAlign().has_value());
+    EXPECT_EQ(sentinel->getAlign()->value(), 4);
+
+    const std::string ir = ModuleText(*module);
+    const std::string symbol = "@__flecha_empty_interface_table";
+    const std::size_t first = ir.find(symbol);
+    ASSERT_NE(first, std::string::npos);
+    EXPECT_EQ(ir.find(symbol, first + symbol.size()), std::string::npos);
+}
+
+TEST(CodeGeneratorTests, EmitsTargetAlignedComposedInterfaceTables) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_lowering_layouts.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    LlvmCodeGenerator generator;
+    generator.ConfigureTarget("i386-unknown-linux-gnu",
+                              llvm::DataLayout("e-p:32:32"));
+    std::unique_ptr<llvm::Module> module =
+        generator.Generate(*result.boundProgram, "interface_tables_test");
+    ASSERT_NE(module, nullptr) << generator.Error();
+    EXPECT_TRUE(VerifyModule(*module).empty());
+
+    std::vector<const void*> expectedConcreteTypes;
+    bool sawOnlyEmptyConcrete = false;
+    for (const InterfaceTablePlan& plan :
+         result.boundProgram->InterfaceTables()) {
+        if (plan.providerMap.concrete.DisplayName() == "EmptyConcrete") {
+            sawOnlyEmptyConcrete = true;
+            EXPECT_EQ(plan.layout.size, 0);
+        }
+        if (plan.layout.size == 0) continue;
+        const void* identity =
+            plan.providerMap.concrete.kind == ConcreteTypeKind::Structure
+                ? static_cast<const void*>(plan.providerMap.concrete.structure)
+                : static_cast<const void*>(
+                      plan.providerMap.concrete.enumeration);
+        if (std::find(expectedConcreteTypes.begin(),
+                      expectedConcreteTypes.end(),
+                      identity) == expectedConcreteTypes.end())
+            expectedConcreteTypes.push_back(identity);
+    }
+    EXPECT_TRUE(sawOnlyEmptyConcrete);
+    std::vector<llvm::GlobalVariable*> emittedTables;
+    for (llvm::GlobalVariable& global : module->globals()) {
+        if (!global.getName().starts_with("__flecha_interface_tables."))
+            continue;
+        emittedTables.push_back(&global);
+        EXPECT_TRUE(global.isConstant());
+        EXPECT_TRUE(global.hasGlobalUnnamedAddr());
+        EXPECT_EQ(global.getLinkage(), llvm::GlobalValue::LinkOnceODRLinkage);
+        EXPECT_NE(global.getComdat(), nullptr);
+        ASSERT_TRUE(global.getAlign().has_value());
+        EXPECT_EQ(global.getAlign()->value(), 4);
+        std::vector<llvm::Constant*> entries;
+        CollectInterfaceTableEntries(global.getInitializer(), entries);
+        ASSERT_FALSE(entries.empty());
+        for (llvm::Constant* entry : entries) {
+            EXPECT_TRUE(entry->getType()->isPointerTy());
+            EXPECT_FALSE(llvm::isa<llvm::ConstantPointerNull>(entry));
+            EXPECT_TRUE(llvm::isa<llvm::Function>(entry));
+        }
+    }
+    EXPECT_EQ(emittedTables.size(), expectedConcreteTypes.size());
+
+    llvm::GlobalVariable* multiRoot = nullptr;
+    llvm::GlobalVariable* boxI32 = nullptr;
+    llvm::GlobalVariable* boxString = nullptr;
+    llvm::GlobalVariable* mode = nullptr;
+    std::string boxI32Target;
+    std::string boxStringTarget;
+    for (const InterfaceTablePlan& plan :
+         result.boundProgram->InterfaceTables()) {
+        if (plan.providerMap.providers.empty()) continue;
+        if (plan.providerMap.concrete.DisplayName() == "Box<i32>")
+            boxI32Target = plan.providerMap.providers[0].function->LinkName();
+        if (plan.providerMap.concrete.DisplayName() == "Box<string>")
+            boxStringTarget =
+                plan.providerMap.providers[0].function->LinkName();
+    }
+    ASSERT_FALSE(boxI32Target.empty());
+    ASSERT_FALSE(boxStringTarget.empty());
+    for (llvm::GlobalVariable* table : emittedTables) {
+        if (InterfaceTableCalls(*table, "Supplied::supplied") &&
+            InterfaceTableCalls(*table, "MultiRootConcrete::required"))
+            multiRoot = table;
+        if (InterfaceTableCalls(*table, boxI32Target)) boxI32 = table;
+        if (InterfaceTableCalls(*table, boxStringTarget)) boxString = table;
+        if (InterfaceTableCalls(*table, "Mode::reset")) mode = table;
+    }
+
+    ASSERT_NE(multiRoot, nullptr);
+    auto* type = llvm::dyn_cast<llvm::StructType>(multiRoot->getValueType());
+    ASSERT_NE(type, nullptr);
+    ASSERT_EQ(type->getNumElements(), 2);
+    EXPECT_TRUE(type->getElementType(0)->isStructTy());
+    EXPECT_TRUE(type->getElementType(1)->isStructTy());
+    const llvm::StructLayout* layout =
+        module->getDataLayout().getStructLayout(type);
+    EXPECT_EQ(layout->getElementOffset(0), 0);
+    EXPECT_EQ(layout->getElementOffset(1), 4);
+    EXPECT_EQ(layout->getSizeInBytes(), 8);
+    auto* multiRootInitializer =
+        llvm::dyn_cast<llvm::ConstantStruct>(multiRoot->getInitializer());
+    ASSERT_NE(multiRootInitializer, nullptr);
+    ASSERT_EQ(multiRootInitializer->getNumOperands(), 2);
+    EXPECT_TRUE(InterfaceTableValueCalls(
+        llvm::cast<llvm::Constant>(multiRootInitializer->getOperand(0)),
+        "Supplied::supplied"));
+    EXPECT_TRUE(InterfaceTableValueCalls(
+        llvm::cast<llvm::Constant>(multiRootInitializer->getOperand(1)),
+        "MultiRootConcrete::required"));
+
+    ASSERT_NE(boxI32, nullptr);
+    ASSERT_NE(boxString, nullptr);
+    EXPECT_NE(boxI32, boxString);
+    EXPECT_NE(boxI32->getName(), boxString->getName());
+    ASSERT_NE(mode, nullptr);
+
+    llvm::GlobalVariable* sentinel =
+        module->getNamedGlobal("__flecha_empty_interface_table");
+    ASSERT_NE(sentinel, nullptr);
+    EXPECT_TRUE(sentinel->isConstant());
+    const std::string ir = ModuleText(*module);
+    const std::string sentinelSymbol = "@__flecha_empty_interface_table";
+    const std::size_t first = ir.find(sentinelSymbol);
+    ASSERT_NE(first, std::string::npos);
+    EXPECT_EQ(ir.find(sentinelSymbol, first + sentinelSymbol.size()),
+              std::string::npos);
+}
+
+TEST(CodeGeneratorTests, EmitsInterfaceProviderThunksWithoutRuntimeWork) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_lowering_layouts.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+
+    std::vector<llvm::Function*> adapters;
+    for (llvm::Function& function : result.module->functions()) {
+        if (!function.getName().starts_with("__flecha_interface_adapter."))
+            continue;
+        adapters.push_back(&function);
+        EXPECT_EQ(function.getLinkage(), llvm::GlobalValue::LinkOnceODRLinkage);
+        EXPECT_TRUE(function.hasGlobalUnnamedAddr());
+        EXPECT_TRUE(function.hasFnAttribute(llvm::Attribute::AlwaysInline));
+        ASSERT_GE(function.arg_size(), 2);
+        EXPECT_TRUE(function.getArg(0)->getType()->isPointerTy());
+        EXPECT_TRUE(function.getArg(1)->getType()->isPointerTy());
+        for (llvm::BasicBlock& block : function)
+            for (llvm::Instruction& instruction : block)
+                if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+                    EXPECT_NE(call->getCalledFunction(), nullptr);
+                    auto* callInstruction =
+                        llvm::dyn_cast<llvm::CallInst>(call);
+                    ASSERT_NE(callInstruction, nullptr);
+                    EXPECT_EQ(callInstruction->getTailCallKind(),
+                              llvm::CallInst::TCK_Tail);
+                    EXPECT_FALSE(
+                        call->getCalledFunction()->getName().starts_with(
+                            "flecha_runtime_v1_alloc"));
+                    EXPECT_FALSE(
+                        call->getCalledFunction()->getName().starts_with(
+                            "flecha_runtime_v1_free"));
+                }
+    }
+
+    llvm::Function* concrete = nullptr;
+    llvm::Function* transforming = nullptr;
+    llvm::Function* body = nullptr;
+    llvm::Function* adjusted = nullptr;
+    std::size_t adjustedAdapterCount = 0;
+    for (llvm::Function* adapter : adapters) {
+        llvm::Function* target = AdapterTarget(*adapter);
+        if (target == nullptr) continue;
+        if (target->getName() == "ConcreteOverride::execute")
+            concrete = adapter;
+        if (target->getName() == "Transformer::transform")
+            transforming = adapter;
+        if (target->getName() == "Supplied::supplied") body = adapter;
+        if (target->getName() == "Provided::adjusted") {
+            adjusted = adapter;
+            ++adjustedAdapterCount;
+        }
+    }
+
+    ASSERT_NE(concrete, nullptr);
+    ASSERT_EQ(concrete->arg_size(), 2);
+    EXPECT_TRUE(concrete->getArg(1)->use_empty());
+    for (llvm::Instruction& instruction : concrete->getEntryBlock()) {
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+            ASSERT_NE(call->getCalledFunction(), nullptr);
+            EXPECT_EQ(call->getCalledFunction()->getName(),
+                      "ConcreteOverride::execute");
+            ASSERT_EQ(call->arg_size(), 1);
+            EXPECT_EQ(call->getArgOperand(0), concrete->getArg(0));
+        }
+        EXPECT_FALSE(llvm::isa<llvm::GetElementPtrInst>(instruction));
+        EXPECT_FALSE(llvm::isa<llvm::InsertValueInst>(instruction));
+    }
+
+    ASSERT_NE(transforming, nullptr);
+    ASSERT_EQ(transforming->arg_size(), 4);
+    EXPECT_TRUE(transforming->getArg(0)->getType()->isPointerTy());
+    EXPECT_TRUE(transforming->getArg(1)->getType()->isPointerTy());
+    EXPECT_TRUE(transforming->getArg(2)->getType()->isPointerTy());
+    EXPECT_TRUE(transforming->getArg(3)->getType()->isIntegerTy(32));
+    EXPECT_TRUE(transforming->getArg(2)->use_empty());
+    for (llvm::Instruction& instruction : transforming->getEntryBlock()) {
+        auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (call == nullptr) continue;
+        ASSERT_EQ(call->arg_size(), 3);
+        EXPECT_EQ(call->getArgOperand(0), transforming->getArg(0));
+        EXPECT_EQ(call->getArgOperand(1), transforming->getArg(1));
+        EXPECT_EQ(call->getArgOperand(2), transforming->getArg(3));
+    }
+
+    ASSERT_NE(body, nullptr);
+    ASSERT_EQ(body->arg_size(), 2);
+    std::size_t bodyInsertions = 0;
+    for (llvm::Instruction& instruction : body->getEntryBlock()) {
+        if (llvm::isa<llvm::InsertValueInst>(instruction)) ++bodyInsertions;
+        EXPECT_FALSE(llvm::isa<llvm::GetElementPtrInst>(instruction));
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+            ASSERT_EQ(call->arg_size(), 1);
+            EXPECT_TRUE(call->getArgOperand(0)->getType()->isStructTy());
+        }
+    }
+    EXPECT_EQ(bodyInsertions, 2);
+
+    ASSERT_NE(adjusted, nullptr);
+    EXPECT_EQ(adjustedAdapterCount, 1);
+    ASSERT_EQ(adjusted->arg_size(), 2);
+    std::size_t adjustedInsertions = 0;
+    std::size_t adjustments = 0;
+    for (llvm::Instruction& instruction : adjusted->getEntryBlock()) {
+        if (llvm::isa<llvm::InsertValueInst>(instruction)) ++adjustedInsertions;
+        if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&instruction)) {
+            ++adjustments;
+            ASSERT_EQ(gep->getNumIndices(), 1);
+            auto* offset =
+                llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
+            ASSERT_NE(offset, nullptr);
+            EXPECT_EQ(offset->getSExtValue(),
+                      -static_cast<std::int64_t>(sizeof(void*)));
+        }
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction)) {
+            ASSERT_NE(call->getCalledFunction(), nullptr);
+            EXPECT_EQ(call->getCalledFunction()->getName(),
+                      "Provided::adjusted");
+        }
+    }
+    EXPECT_EQ(adjustedInsertions, 2);
+    EXPECT_EQ(adjustments, 1);
+
+    std::size_t adjustedEntries = 0;
+    for (llvm::GlobalVariable& global : result.module->globals()) {
+        if (!global.getName().starts_with("__flecha_interface_tables."))
+            continue;
+        std::vector<llvm::Constant*> entries;
+        CollectInterfaceTableEntries(global.getInitializer(), entries);
+        adjustedEntries += static_cast<std::size_t>(
+            std::count(entries.begin(), entries.end(),
+                       static_cast<llvm::Constant*>(adjusted)));
+    }
+    EXPECT_EQ(adjustedEntries, 2);
+}
+
+TEST(CodeGeneratorTests,
+     EmitsTypedVariadicShapeSlotsWithoutRuntimePackInfrastructure) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_variadic_dispatch.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+
+    std::size_t tableGlobals = 0;
+    for (llvm::GlobalVariable& global : result.module->globals())
+        if (global.getName().starts_with("__flecha_interface_tables."))
+            ++tableGlobals;
+    EXPECT_EQ(tableGlobals, 3);
+
+    std::size_t adapters = 0;
+    for (llvm::Function& function : result.module->functions()) {
+        if (!function.getName().starts_with("__flecha_interface_adapter."))
+            continue;
+        ++adapters;
+        EXPECT_TRUE(function.getName().contains(".shape."));
+        std::size_t calls = 0;
+        for (llvm::Instruction& instruction : llvm::instructions(function)) {
+            const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+            if (call == nullptr) continue;
+            ++calls;
+            ASSERT_NE(call->getCalledFunction(), nullptr);
+            EXPECT_FALSE(call->getCalledFunction()->getName().starts_with(
+                "flecha_runtime_v1_alloc"));
+            EXPECT_FALSE(call->getCalledFunction()->getName().starts_with(
+                "flecha_runtime_v1_free"));
+        }
+        EXPECT_EQ(calls, 1);
+    }
+    EXPECT_EQ(adapters, 6);
+
+    llvm::Function* pair = result.module->getFunction("callPair");
+    ASSERT_NE(pair, nullptr);
+    bool foundTypedDispatch = false;
+    for (llvm::Instruction& instruction : llvm::instructions(*pair)) {
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (call != nullptr && call->getCalledFunction() == nullptr &&
+            call->arg_size() == 4)
+            foundTypedDispatch = true;
+    }
+    EXPECT_TRUE(foundTypedDispatch);
+
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_EQ(ir.find("va_arg"), std::string::npos);
+    EXPECT_EQ(ir.find("runtime_pack"), std::string::npos);
+    EXPECT_EQ(ir.find("interface.lookup"), std::string::npos);
+
+    LlvmCodeGenerator i386Generator;
+    i386Generator.ConfigureTarget("i386-unknown-linux-gnu",
+                                  llvm::DataLayout("e-p:32:32"));
+    std::unique_ptr<llvm::Module> i386 =
+        i386Generator.Generate(*result.boundProgram, "variadic_interface_i386");
+    ASSERT_NE(i386, nullptr) << i386Generator.Error();
+    EXPECT_TRUE(VerifyModule(*i386).empty());
+    llvm::Function* i386Pair = i386->getFunction("callPair");
+    ASSERT_NE(i386Pair, nullptr);
+    bool foundI386Dispatch = false;
+    for (llvm::Instruction& instruction : llvm::instructions(*i386Pair)) {
+        const auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (call != nullptr && call->getCalledFunction() == nullptr &&
+            call->arg_size() == 4)
+            foundI386Dispatch = true;
+    }
+    EXPECT_TRUE(foundI386Dispatch);
+}
+
+TEST(CodeGeneratorTests,
+     DispatchesInterfaceMethodsThroughMaterializedCanonicalSlots) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_dynamic_dispatch.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const llvm::DataLayout& layout = result.module->getDataLayout();
+
+    llvm::Function* directView = result.module->getFunction("callStep");
+    llvm::Function* rootView = result.module->getFunction("callRootStep");
+    llvm::Function* relay = result.module->getFunction("Counter::relay");
+    llvm::Function* aggregate = result.module->getFunction("callAggregate");
+    llvm::Function* borrowed = result.module->getFunction("callBorrow");
+    ASSERT_NE(directView, nullptr);
+    ASSERT_NE(rootView, nullptr);
+    ASSERT_NE(relay, nullptr);
+    ASSERT_NE(aggregate, nullptr);
+    ASSERT_NE(borrowed, nullptr);
+
+    const auto directCalls = IndirectCalls(*directView);
+    ASSERT_EQ(directCalls.size(), 1);
+    ASSERT_EQ(directCalls[0]->arg_size(), 3);
+    EXPECT_TRUE(directCalls[0]->getArgOperand(0)->getType()->isPointerTy());
+    EXPECT_TRUE(directCalls[0]->getArgOperand(1)->getType()->isPointerTy());
+    EXPECT_TRUE(directCalls[0]->getArgOperand(2)->getType()->isIntegerTy(32));
+    EXPECT_FALSE(
+        DynamicTableAdjustment(directCalls[0]->getArgOperand(1), layout)
+            .has_value());
+
+    const auto rootCalls = IndirectCalls(*rootView);
+    ASSERT_EQ(rootCalls.size(), 1);
+    ASSERT_EQ(rootCalls[0]->arg_size(), 3);
+    EXPECT_EQ(DynamicTableAdjustment(rootCalls[0]->getArgOperand(1), layout),
+              static_cast<std::int64_t>(sizeof(void*)));
+
+    const auto relayCalls = IndirectCalls(*relay);
+    ASSERT_EQ(relayCalls.size(), 1);
+    EXPECT_EQ(relayCalls[0]->arg_size(), 3);
+
+    const auto aggregateCalls = IndirectCalls(*aggregate);
+    ASSERT_EQ(aggregateCalls.size(), 1);
+    EXPECT_TRUE(aggregateCalls[0]->getType()->isVoidTy());
+    ASSERT_EQ(aggregateCalls[0]->arg_size(), 4);
+    EXPECT_EQ(aggregateCalls[0]->getArgOperand(0), aggregate->getArg(0));
+    EXPECT_TRUE(aggregateCalls[0]->getArgOperand(1)->getType()->isPointerTy());
+    EXPECT_TRUE(aggregateCalls[0]->getArgOperand(2)->getType()->isPointerTy());
+    EXPECT_TRUE(
+        aggregateCalls[0]->getArgOperand(3)->getType()->isIntegerTy(64));
+
+    const auto borrowCalls = IndirectCalls(*borrowed);
+    ASSERT_EQ(borrowCalls.size(), 1);
+    EXPECT_TRUE(borrowCalls[0]->getType()->isPointerTy());
+
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_EQ(ir.find("flecha_runtime_v1_alloc"), std::string::npos);
+    EXPECT_EQ(ir.find("inttoptr"), std::string::npos);
+    EXPECT_EQ(ir.find("ptrtoint"), std::string::npos);
+}
+
+TEST(CodeGeneratorTests,
+     KeepsConcreteCallsDirectAndDispatchesEveryConcreteInterfaceShape) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_dynamic_dispatch.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+
+    llvm::Function* direct = result.module->getFunction("directConcrete");
+    ASSERT_NE(direct, nullptr);
+    EXPECT_TRUE(IndirectCalls(*direct).empty());
+    bool calledConcrete = false;
+    for (llvm::Instruction& instruction : llvm::instructions(*direct))
+        if (auto* call = llvm::dyn_cast<llvm::CallBase>(&instruction))
+            calledConcrete |= call->getCalledFunction() != nullptr &&
+                              call->getCalledFunction()->getName() ==
+                                  "DispatchConcrete::step";
+    EXPECT_TRUE(calledConcrete);
+
+    for (std::string_view name :
+         {"dispatchConcrete", "dispatchEnum", "dispatchBoxI32",
+          "dispatchBoxString", "dispatchReordered", "dispatchThirdRoot",
+          "dispatchFinal", "dispatchDirectFinal", "deferStep",
+          "directInheritedDefault", "directInheritedDefaultReference",
+          "directInheritedOverload", "directInheritedEnum",
+          "directInheritedGeneric", "directInheritedFinal"}) {
+        llvm::Function* function = result.module->getFunction(
+            llvm::StringRef(name.data(), name.size()));
+        ASSERT_NE(function, nullptr) << name;
+        EXPECT_FALSE(IndirectCalls(*function).empty()) << name;
+    }
+    llvm::Function* externalOnly =
+        result.module->getFunction("callExternalOnly");
+    ASSERT_NE(externalOnly, nullptr);
+    EXPECT_EQ(IndirectCalls(*externalOnly).size(), 1);
+    for (std::string_view name : {"callMutableOverload", "callConstOverload"}) {
+        llvm::Function* function = result.module->getFunction(
+            llvm::StringRef(name.data(), name.size()));
+        ASSERT_NE(function, nullptr) << name;
+        EXPECT_EQ(IndirectCalls(*function).size(), 1) << name;
+    }
+}
+
+TEST(CodeGeneratorTests, RetargetsInterfaceDispatchSlotsToI386) {
+    GeneratedSource result =
+        GenerateInterfaceFixture("valid_dynamic_dispatch.fl");
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    LlvmCodeGenerator generator;
+    generator.ConfigureTarget("i386-unknown-linux-gnu",
+                              llvm::DataLayout("e-p:32:32"));
+    std::unique_ptr<llvm::Module> module =
+        generator.Generate(*result.boundProgram, "interface_dispatch_i386");
+    ASSERT_NE(module, nullptr) << generator.Error();
+    EXPECT_TRUE(VerifyModule(*module).empty());
+
+    llvm::Function* rootView = module->getFunction("callRootStep");
+    ASSERT_NE(rootView, nullptr);
+    const auto calls = IndirectCalls(*rootView);
+    ASSERT_EQ(calls.size(), 1);
+    EXPECT_EQ(DynamicTableAdjustment(calls[0]->getArgOperand(1),
+                                     module->getDataLayout()),
+              4);
+    const std::string ir = ModuleText(*module);
+    EXPECT_NE(ir.find("interface.slot.address = getelementptr inbounds i8, "
+                      "ptr %interface.table, i32 4"),
+              std::string::npos);
+}
+
+TEST(CodeGeneratorTests,
+     BuildsConcreteInterfaceCastsFromMaterializedLocations) {
+    GeneratedSource result = GenerateInterfaceFixture("valid_casts_upcasts.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const llvm::DataLayout& layout = result.module->getDataLayout();
+    llvm::Function* castMulti = result.module->getFunction("castMulti");
+    ASSERT_NE(castMulti, nullptr);
+    std::vector<llvm::InsertValueInst*> casts = InterfaceReferences(*castMulti);
+    ASSERT_EQ(casts.size(), 8);
+
+    llvm::Value* data = InterfaceReferenceDataValue(*casts[0]);
+    ASSERT_NE(data, nullptr);
+    for (llvm::InsertValueInst* cast : casts)
+        EXPECT_EQ(InterfaceReferenceDataValue(*cast), data);
+
+    std::vector<std::pair<llvm::GlobalVariable*, std::int64_t>> tables;
+    for (llvm::InsertValueInst* cast : casts)
+        tables.push_back(
+            GlobalTableAndOffset(cast->getInsertedValueOperand(), layout));
+    ASSERT_NE(tables[0].first, nullptr);
+    EXPECT_EQ(tables[0], tables[1]);
+    EXPECT_EQ(tables[0].second, 0);
+    EXPECT_EQ(tables[2].first, tables[0].first);
+    EXPECT_EQ(tables[2].second, 6 * static_cast<std::int64_t>(sizeof(void*)));
+    EXPECT_EQ(tables[3].first, tables[0].first);
+    EXPECT_EQ(tables[3].second, 2 * static_cast<std::int64_t>(sizeof(void*)));
+    EXPECT_EQ(tables[4].first->getName(), "__flecha_empty_interface_table");
+    EXPECT_EQ(tables[5].first, tables[4].first);
+    EXPECT_EQ(tables[6].first, tables[4].first);
+    EXPECT_EQ(tables[7], tables[3]);
+
+    llvm::Function* castEmptyOnly = result.module->getFunction("castEmptyOnly");
+    ASSERT_NE(castEmptyOnly, nullptr);
+    const auto allEmptyCasts = InterfaceReferences(*castEmptyOnly);
+    ASSERT_EQ(allEmptyCasts.size(), 1);
+    EXPECT_EQ(GlobalTableAndOffset(allEmptyCasts[0]->getInsertedValueOperand(),
+                                   layout)
+                  .first,
+              tables[4].first);
+    std::size_t compositeCount = 0;
+    for (const llvm::GlobalVariable& global : result.module->globals())
+        if (global.getName().starts_with("__flecha_interface_tables."))
+            ++compositeCount;
+    EXPECT_EQ(compositeCount, 6);
+
+    EXPECT_TRUE(
+        InterfaceTableCalls(*tables[0].first, "MultiConcrete::concrete"));
+    EXPECT_TRUE(InterfaceTableCalls(*tables[0].first, "Prefix::prefix"));
+    EXPECT_TRUE(InterfaceTableCalls(*tables[0].first, "Pad::pad"));
+    EXPECT_TRUE(InterfaceTableCalls(*tables[0].first, "Root::aggregate"));
+    EXPECT_TRUE(InterfaceTableCalls(*tables[0].first, "OtherRoot::other"));
+
+    auto tableFor = [&](std::string_view functionName) {
+        llvm::Function* function = result.module->getFunction(
+            llvm::StringRef(functionName.data(), functionName.size()));
+        EXPECT_NE(function, nullptr);
+        if (function == nullptr)
+            return static_cast<llvm::GlobalVariable*>(nullptr);
+        const auto references = InterfaceReferences(*function);
+        EXPECT_FALSE(references.empty());
+        return references.empty()
+                   ? static_cast<llvm::GlobalVariable*>(nullptr)
+                   : GlobalTableAndOffset(
+                         references[0]->getInsertedValueOperand(), layout)
+                         .first;
+    };
+    llvm::GlobalVariable* boxI32 = tableFor("castBoxI32");
+    llvm::GlobalVariable* boxString = tableFor("castBoxString");
+    llvm::GlobalVariable* enumeration = tableFor("castEnum");
+    ASSERT_NE(boxI32, nullptr);
+    ASSERT_NE(boxString, nullptr);
+    ASSERT_NE(enumeration, nullptr);
+    EXPECT_NE(boxI32, boxString);
+    EXPECT_TRUE(
+        enumeration->getName().starts_with("__flecha_interface_tables.enum."));
+
+    for (llvm::Instruction& instruction : llvm::instructions(*castMulti))
+        EXPECT_FALSE(llvm::isa<llvm::CallBase>(instruction));
+}
+
+TEST(CodeGeneratorTests, RetargetsCastOffsetsWithTheMaterializedAbi) {
+    GeneratedSource result = GenerateInterfaceFixture("valid_casts_upcasts.fl");
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    LlvmCodeGenerator generator;
+    generator.ConfigureTarget("i386-unknown-linux-gnu",
+                              llvm::DataLayout("e-p:32:32"));
+    std::unique_ptr<llvm::Module> module =
+        generator.Generate(*result.boundProgram, "interface_cast_i386");
+    ASSERT_NE(module, nullptr) << generator.Error();
+    EXPECT_TRUE(VerifyModule(*module).empty());
+    llvm::Function* concrete = module->getFunction("castMulti");
+    ASSERT_NE(concrete, nullptr);
+    const auto concreteCasts = InterfaceReferences(*concrete);
+    ASSERT_EQ(concreteCasts.size(), 8);
+    EXPECT_EQ(GlobalTableAndOffset(concreteCasts[2]->getInsertedValueOperand(),
+                                   module->getDataLayout())
+                  .second,
+              24);
+    EXPECT_EQ(GlobalTableAndOffset(concreteCasts[3]->getInsertedValueOperand(),
+                                   module->getDataLayout())
+                  .second,
+              8);
+
+    llvm::Function* upcast = module->getFunction("upcastRoot");
+    ASSERT_NE(upcast, nullptr);
+    const auto upcasts = InterfaceReferences(*upcast);
+    ASSERT_EQ(upcasts.size(), 6);
+    EXPECT_EQ(DynamicTableAdjustment(upcasts[0]->getInsertedValueOperand(),
+                                     module->getDataLayout()),
+              4);
+    EXPECT_EQ(DynamicTableAdjustment(upcasts[1]->getInsertedValueOperand(),
+                                     module->getDataLayout()),
+              8);
+}
+
+TEST(CodeGeneratorTests, UpcastsOnlyAdjustTheMaterializedTablePointer) {
+    GeneratedSource result = GenerateInterfaceFixture("valid_casts_upcasts.fl");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    const llvm::DataLayout& layout = result.module->getDataLayout();
+    llvm::Function* root = result.module->getFunction("upcastRoot");
+    ASSERT_NE(root, nullptr);
+    const auto casts = InterfaceReferences(*root);
+    ASSERT_EQ(casts.size(), 6);
+    for (llvm::InsertValueInst* cast : casts) {
+        auto* extracted = llvm::dyn_cast<llvm::ExtractValueInst>(
+            InterfaceReferenceDataValue(*cast));
+        ASSERT_NE(extracted, nullptr);
+        ASSERT_EQ(extracted->getNumIndices(), 1);
+        EXPECT_EQ(*extracted->idx_begin(), 0);
+    }
+    EXPECT_EQ(
+        DynamicTableAdjustment(casts[0]->getInsertedValueOperand(), layout),
+        static_cast<std::int64_t>(sizeof(void*)));
+    EXPECT_EQ(
+        DynamicTableAdjustment(casts[1]->getInsertedValueOperand(), layout),
+        2 * static_cast<std::int64_t>(sizeof(void*)));
+    EXPECT_EQ(
+        DynamicTableAdjustment(casts[2]->getInsertedValueOperand(), layout),
+        static_cast<std::int64_t>(sizeof(void*)));
+    const auto empty =
+        GlobalTableAndOffset(casts[3]->getInsertedValueOperand(), layout);
+    ASSERT_NE(empty.first, nullptr);
+    EXPECT_EQ(empty.first->getName(), "__flecha_empty_interface_table");
+    const auto emptyAncestor =
+        GlobalTableAndOffset(casts[4]->getInsertedValueOperand(), layout);
+    EXPECT_EQ(emptyAncestor.first, empty.first);
+    EXPECT_EQ(
+        DynamicTableAdjustment(casts[5]->getInsertedValueOperand(), layout),
+        2 * static_cast<std::int64_t>(sizeof(void*)));
+
+    llvm::Function* parent = result.module->getFunction("upcastParent");
+    ASSERT_NE(parent, nullptr);
+    const auto parentCasts = InterfaceReferences(*parent);
+    ASSERT_EQ(parentCasts.size(), 2);
+    EXPECT_FALSE(DynamicTableAdjustment(
+                     parentCasts[0]->getInsertedValueOperand(), layout)
+                     .has_value());
+    EXPECT_EQ(DynamicTableAdjustment(parentCasts[1]->getInsertedValueOperand(),
+                                     layout),
+              static_cast<std::int64_t>(sizeof(void*)));
+
+    llvm::Function* other = result.module->getFunction("upcastOther");
+    ASSERT_NE(other, nullptr);
+    const auto otherCasts = InterfaceReferences(*other);
+    ASSERT_EQ(otherCasts.size(), 1);
+    EXPECT_FALSE(
+        DynamicTableAdjustment(otherCasts[0]->getInsertedValueOperand(), layout)
+            .has_value());
+
+    for (llvm::Function* function : {root, parent, other})
+        for (llvm::Instruction& instruction : llvm::instructions(*function))
+            EXPECT_FALSE(llvm::isa<llvm::CallBase>(instruction));
+}
+
+TEST(CodeGeneratorTests, LeavesProgramsWithoutInterfacesFreeOfInfrastructure) {
+    GeneratedSource result =
+        Generate("i32 identity(i32 value) { return value; }");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    for (const llvm::GlobalVariable& global : result.module->globals())
+        EXPECT_FALSE(global.getName().starts_with("__flecha_interface_"));
+    for (const llvm::Function& function : *result.module)
+        EXPECT_FALSE(
+            function.getName().starts_with("__flecha_interface_adapter."));
+}
+
 TEST(CodeGeneratorTests, EmitsAggregateValuesAndBoundsCheckedElementAddresses) {
     GeneratedSource result = Generate(
         "[2]u8 make() { return [1, 2]; }"
@@ -4122,7 +4721,9 @@ TEST(CodeGeneratorTests, EmitsAggregateValuesAndBoundsCheckedElementAddresses) {
     EXPECT_NE(ir.find("define [2 x i8] @copy([2 x i8] %value)"),
               std::string::npos);
     EXPECT_NE(ir.find("icmp ult i64"), std::string::npos);
-    EXPECT_NE(ir.find("call void @llvm.trap()"), std::string::npos);
+    EXPECT_NE(ir.find("call void @flecha_runtime_v1_bounds_error"),
+              std::string::npos);
+    EXPECT_EQ(ir.find("call void @llvm.trap()"), std::string::npos);
     EXPECT_NE(ir.find("getelementptr inbounds [2 x i8]"), std::string::npos);
 }
 
@@ -4189,7 +4790,7 @@ TEST(CodeGeneratorTests, EmitsStringAndStringViewRanges) {
     ASSERT_NE(result.module, nullptr) << result.generator->Error();
     EXPECT_TRUE(VerifyModule(*result.module).empty());
     const std::string ir = ModuleText(*result.module);
-    EXPECT_NE(ir.find("flecha_runtime_v1_string_view_at"), std::string::npos);
+    EXPECT_NE(ir.find("flecha_runtime_v1_bounds_error"), std::string::npos);
     EXPECT_NE(ir.find("trunc i64"), std::string::npos);
 }
 
@@ -4311,7 +4912,11 @@ TEST(CodeGeneratorTests, EmitsSliceDescriptorsChecksAndReborrowedCalls) {
     EXPECT_NE(ir.find("{ ptr, i64 }"), std::string::npos);
     EXPECT_NE(ir.find("icmp ule i64"), std::string::npos);
     EXPECT_NE(ir.find("icmp ult i64"), std::string::npos);
-    EXPECT_NE(ir.find("call void @llvm.trap()"), std::string::npos);
+    EXPECT_NE(ir.find("call void @flecha_runtime_v1_slice_bounds_error"),
+              std::string::npos);
+    EXPECT_NE(ir.find("call void @flecha_runtime_v1_bounds_error"),
+              std::string::npos);
+    EXPECT_EQ(ir.find("call void @llvm.trap()"), std::string::npos);
 }
 
 TEST(CodeGeneratorTests, EmitsDynamicDeferredRecordsAndScopeStackRestoration) {

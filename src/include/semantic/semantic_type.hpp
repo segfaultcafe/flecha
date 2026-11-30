@@ -39,11 +39,14 @@ enum class SemanticTypeKind {
     Null,
     None,
     Function,
+    Task,
+    CheckedAsyncResult,
     Error,
     ErrorValue,
     NamedError,
     Enum,
     Structure,
+    Interface,
 };
 
 struct ErrorFamily final {
@@ -54,6 +57,7 @@ struct ErrorFamily final {
 
 struct StructureType;
 struct EnumType;
+struct InterfaceType;
 struct CallableSignature;
 
 class SemanticType final {
@@ -94,6 +98,12 @@ class SemanticType final {
           _isConst(isConst),
           _enum(enumeration) {}
     const EnumType* Enum() const { return _enum; }
+    explicit SemanticType(const InterfaceType* interfaceType,
+                          bool isConst = false)
+        : _kind(SemanticTypeKind::Interface),
+          _isConst(isConst),
+          _interface(interfaceType) {}
+    const InterfaceType* Interface() const { return _interface; }
     explicit SemanticType(std::shared_ptr<const CallableSignature> signature,
                           bool isConst = false)
         : _kind(SemanticTypeKind::Function),
@@ -144,7 +154,9 @@ class SemanticType final {
                _kind == SemanticTypeKind::Reference ||
                _kind == SemanticTypeKind::Array ||
                _kind == SemanticTypeKind::Slice ||
-               _kind == SemanticTypeKind::Tuple;
+               _kind == SemanticTypeKind::Tuple ||
+               _kind == SemanticTypeKind::Task ||
+               _kind == SemanticTypeKind::CheckedAsyncResult;
     }
     [[nodiscard]] std::uint64_t Length() const { return _length; }
     [[nodiscard]] const SemanticType* Target() const { return _target.get(); }
@@ -165,6 +177,7 @@ class SemanticType final {
     std::shared_ptr<const ErrorFamily> _family;
     const StructureType* _structure = nullptr;
     const EnumType* _enum = nullptr;
+    const InterfaceType* _interface = nullptr;
     std::shared_ptr<const CallableSignature> _signature;
     std::uint64_t _length = 0;
     std::shared_ptr<const SemanticType> _target;
@@ -180,14 +193,23 @@ struct CallableSignature final {
     bool isUnsafe = false;
     bool isOnce = false;
     bool isCrashable = false;
+    bool isAsync = false;
 
     bool operator==(const CallableSignature& other) const;
 };
 
 [[nodiscard]] bool IsAssignable(SemanticType destination, SemanticType source);
+// True when values of this type can retain checked-reference origins through
+// aggregate, callable, task, or owned-sequence storage. Recursive structure
+// graphs are inspected without revisiting a structure already in progress.
+[[nodiscard]] bool CanCarryBorrow(SemanticType type);
+[[nodiscard]] bool MatchesTypeQuery(SemanticType value, SemanticType candidate,
+                                    bool typeSetQuery);
 [[nodiscard]] bool IsExternAssignable(SemanticType destination,
                                       SemanticType source);
 [[nodiscard]] bool CanReborrow(SemanticType destination, SemanticType source);
+[[nodiscard]] bool CanImplicitlyConvertInterfaceReference(
+    SemanticType source, SemanticType destination);
 [[nodiscard]] bool CanExplicitlyCast(SemanticType source,
                                      SemanticType destination);
 

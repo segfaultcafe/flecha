@@ -16,11 +16,13 @@
 #include <algorithm>
 #include <cstdlib>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "core/integer_literal.hpp"
 #include "core/output_format.hpp"
+#include "lowering/interface_reference.hpp"
 
 namespace flecha::codegen {
 namespace {
@@ -47,6 +49,12 @@ llvm::Instruction* TerminatorOrNull(llvm::BasicBlock* block) {
 #endif
 }
 
+void ApplyOdrComdat(llvm::Module& module, llvm::GlobalObject& object) {
+    const llvm::Triple triple(module.getTargetTriple());
+    if (!triple.isOSBinFormatELF() && !triple.isOSBinFormatCOFF()) return;
+    object.setComdat(module.getOrInsertComdat(object.getName()));
+}
+
 bool CaptureStoredByValue(core::AnonymousFunctionExpression::CaptureMode mode) {
     using CaptureMode = core::AnonymousFunctionExpression::CaptureMode;
     return mode == CaptureMode::Copy || mode == CaptureMode::Lend ||
@@ -70,6 +78,103 @@ bool RequiresTypedDestruction(semantic::SemanticType type) {
         for (const auto& element : type.Elements())
             if (RequiresTypedDestruction(element)) return true;
     return false;
+}
+
+const void* ConcreteInterfaceIdentity(
+    const lowering::ConcreteInterfaceType& concrete) {
+    if (concrete.kind == lowering::ConcreteTypeKind::Structure)
+        return concrete.structure;
+    return concrete.enumeration;
+}
+
+std::string EncodeInterfaceSymbolComponent(std::string_view value) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string result = std::to_string(value.size()) + "_";
+    result.reserve(result.size() + value.size() * 2);
+    for (const unsigned char character : value) {
+        result.push_back(digits[character >> 4]);
+        result.push_back(digits[character & 0xf]);
+    }
+    return result;
+}
+
+std::string InterfaceTableName(
+    const lowering::ConcreteInterfaceType& concrete) {
+    const std::string* identity = nullptr;
+    std::string_view kind;
+    if (concrete.kind == lowering::ConcreteTypeKind::Structure &&
+        concrete.structure != nullptr) {
+        kind = "structure";
+        identity =
+            concrete.structure->syntax != nullptr &&
+                    !concrete.structure->syntax->specializationIdentity.empty()
+                ? &concrete.structure->syntax->specializationIdentity
+                : &concrete.structure->name;
+    }
+    if (concrete.kind == lowering::ConcreteTypeKind::Enum &&
+        concrete.enumeration != nullptr) {
+        kind = "enum";
+        identity = concrete.enumeration->syntax != nullptr &&
+                           !concrete.enumeration->syntax->specializationIdentity
+                                .empty()
+                       ? &concrete.enumeration->syntax->specializationIdentity
+                       : &concrete.enumeration->name;
+    }
+    if (identity == nullptr)
+        throw std::logic_error("incomplete interface table plan");
+    return "__flecha_interface_tables." + std::string(kind) + "." +
+           EncodeInterfaceSymbolComponent(*identity);
+}
+
+std::string InterfaceProviderThunkName(
+    const lowering::EffectiveInterfaceProvider& provider) {
+    if (provider.slot.origin == nullptr ||
+        provider.slot.origin->declaredBy == nullptr ||
+        provider.slot.origin->callable == nullptr ||
+        provider.function == nullptr)
+        throw std::logic_error("incomplete interface provider");
+    const char* kind =
+        provider.kind == lowering::InterfaceProviderKind::ConcreteThunk
+            ? "concrete"
+        : provider.kind == lowering::InterfaceProviderKind::AdjustmentThunk
+            ? "adjustment"
+            : "body";
+    std::string result =
+        "__flecha_interface_adapter." + std::string(kind) + "." +
+        EncodeInterfaceSymbolComponent(provider.slot.origin->declaredBy->name) +
+        "." +
+        EncodeInterfaceSymbolComponent(
+            provider.slot.origin->callable->LinkName());
+    if (provider.kind == lowering::InterfaceProviderKind::ConcreteThunk) {
+        const semantic::StructureType* structure = provider.function->Owner();
+        const semantic::EnumType* enumeration = provider.function->EnumOwner();
+        const std::string* identity = nullptr;
+        if (structure != nullptr)
+            identity =
+                structure->syntax != nullptr &&
+                        !structure->syntax->specializationIdentity.empty()
+                    ? &structure->syntax->specializationIdentity
+                    : &structure->name;
+        else if (enumeration != nullptr)
+            identity =
+                enumeration->syntax != nullptr &&
+                        !enumeration->syntax->specializationIdentity.empty()
+                    ? &enumeration->syntax->specializationIdentity
+                    : &enumeration->name;
+        if (identity == nullptr)
+            throw std::logic_error(
+                "concrete interface provider has no concrete owner");
+        result += "." + EncodeInterfaceSymbolComponent(*identity) + "." +
+                  EncodeInterfaceSymbolComponent(provider.function->LinkName());
+    } else
+        result +=
+            "." + EncodeInterfaceSymbolComponent(provider.function->LinkName());
+    if (provider.kind == lowering::InterfaceProviderKind::AdjustmentThunk)
+        result += "." + std::to_string(provider.tableAdjustment);
+    if (provider.slot.shape.has_value())
+        result += ".shape." +
+                  EncodeInterfaceSymbolComponent(provider.slot.shape->key);
+    return result;
 }
 
 }  // namespace
@@ -117,11 +222,16 @@ llvm::Type* LlvmCodeGenerator::MapType(semantic::SemanticType type) {
         }
         case semantic::SemanticTypeKind::Slice:
         case semantic::SemanticTypeKind::OwnedBuffer:
-        case semantic::SemanticTypeKind::OwnedSlice:
             return llvm::StructType::get(
                 _context, {llvm::PointerType::getUnqual(_context),
                            MapType(semantic::SemanticType(
                                semantic::SemanticTypeKind::USize))});
+        case semantic::SemanticTypeKind::OwnedSlice: {
+            llvm::Type* size = MapType(
+                semantic::SemanticType(semantic::SemanticTypeKind::USize));
+            return llvm::StructType::get(
+                _context, {llvm::PointerType::getUnqual(_context), size, size});
+        }
         case semantic::SemanticTypeKind::Array:
             return llvm::ArrayType::get(MapType(*type.Target()), type.Length());
         case semantic::SemanticTypeKind::I8:
@@ -151,6 +261,9 @@ llvm::Type* LlvmCodeGenerator::MapType(semantic::SemanticType type) {
         case semantic::SemanticTypeKind::Bool:
             return llvm::Type::getInt1Ty(_context);
         case semantic::SemanticTypeKind::Reference:
+            if (lowering::IsInterfaceReference(type))
+                return InterfaceReferenceType();
+            return llvm::PointerType::getUnqual(_context);
         case semantic::SemanticTypeKind::Pointer:
         case semantic::SemanticTypeKind::Null:
             return llvm::PointerType::getUnqual(_context);
@@ -170,6 +283,594 @@ llvm::Type* LlvmCodeGenerator::MapType(semantic::SemanticType type) {
                  std::string(type.Name()) + "'");
             return nullptr;
     }
+}
+
+llvm::StructType* LlvmCodeGenerator::InterfaceReferenceType() {
+    llvm::Type* pointer = llvm::PointerType::getUnqual(_context);
+    return llvm::StructType::get(_context, {pointer, pointer});
+}
+
+llvm::Value* LlvmCodeGenerator::CreateInterfaceReference(llvm::Value* data,
+                                                         llvm::Value* table) {
+    llvm::Type* pointer = llvm::PointerType::getUnqual(_context);
+    if (data == nullptr || table == nullptr || data->getType() != pointer ||
+        table->getType() != pointer ||
+        llvm::isa<llvm::ConstantPointerNull>(data) ||
+        llvm::isa<llvm::ConstantPointerNull>(table)) {
+        Fail("interface reference requires non-null data and table pointers");
+        return nullptr;
+    }
+    llvm::Value* result = llvm::PoisonValue::get(InterfaceReferenceType());
+    result = _builder.CreateInsertValue(
+        result, data,
+        lowering::InterfaceReferenceFieldIndex(
+            lowering::InterfaceReferenceField::Data));
+    return _builder.CreateInsertValue(
+        result, table,
+        lowering::InterfaceReferenceFieldIndex(
+            lowering::InterfaceReferenceField::Table),
+        "interface.reference");
+}
+
+llvm::Value* LlvmCodeGenerator::InterfaceReferenceData(llvm::Value* reference) {
+    if (reference == nullptr ||
+        reference->getType() != InterfaceReferenceType()) {
+        Fail("interface reference data extraction requires a reference value");
+        return nullptr;
+    }
+    return _builder.CreateExtractValue(
+        reference,
+        lowering::InterfaceReferenceFieldIndex(
+            lowering::InterfaceReferenceField::Data),
+        "interface.data");
+}
+
+llvm::Value* LlvmCodeGenerator::InterfaceReferenceTable(
+    llvm::Value* reference) {
+    if (reference == nullptr ||
+        reference->getType() != InterfaceReferenceType()) {
+        Fail("interface reference table extraction requires a reference value");
+        return nullptr;
+    }
+    return _builder.CreateExtractValue(
+        reference,
+        lowering::InterfaceReferenceFieldIndex(
+            lowering::InterfaceReferenceField::Table),
+        "interface.table");
+}
+
+llvm::GlobalVariable* LlvmCodeGenerator::EmptyInterfaceTable() {
+    constexpr std::string_view name = "__flecha_empty_interface_table";
+    if (llvm::GlobalVariable* existing = _module->getNamedGlobal(name))
+        return existing;
+
+    llvm::Type* storage = llvm::Type::getInt8Ty(_context);
+    auto* sentinel = new llvm::GlobalVariable(
+        *_module, storage, true, llvm::GlobalValue::LinkOnceODRLinkage,
+        llvm::ConstantInt::get(storage, 0), name);
+    sentinel->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    ApplyOdrComdat(*_module, *sentinel);
+    const llvm::Align alignment = _dataLayout.has_value()
+                                      ? _dataLayout->getPointerABIAlignment(0)
+                                      : llvm::Align(alignof(void*));
+    sentinel->setAlignment(alignment);
+    return sentinel;
+}
+
+llvm::StructType* LlvmCodeGenerator::InterfaceTableType(
+    const lowering::InterfaceTableLayout& layout) {
+    std::vector<llvm::Type*> fields;
+    fields.reserve(layout.parents.size() + layout.slots.size());
+    for (const lowering::ParentLayout& parent : layout.parents) {
+        if (parent.table == nullptr) {
+            Fail("interface table parent has no layout");
+            return nullptr;
+        }
+        llvm::StructType* parentType = InterfaceTableType(*parent.table);
+        if (parentType == nullptr) return nullptr;
+        fields.push_back(parentType);
+    }
+    llvm::Type* pointer = llvm::PointerType::getUnqual(_context);
+    fields.insert(fields.end(), layout.slots.size(), pointer);
+    return llvm::StructType::get(_context, fields);
+}
+
+bool LlvmCodeGenerator::ValidateInterfaceTableType(
+    const lowering::InterfaceTableLayout& layout, llvm::StructType* type) {
+    if (type == nullptr ||
+        type->getNumElements() != layout.parents.size() + layout.slots.size())
+        return Fail("interface table type does not match its lowering plan");
+
+    const llvm::DataLayout& dataLayout = _module->getDataLayout();
+    const llvm::StructLayout* structLayout = dataLayout.getStructLayout(type);
+    if (structLayout->getSizeInBytes() != layout.size ||
+        structLayout->getAlignment().value() != layout.alignment)
+        return Fail(
+            "interface table LLVM layout does not match its lowering "
+            "plan");
+
+    std::size_t index = 0;
+    for (const lowering::ParentLayout& parent : layout.parents) {
+        if (structLayout->getElementOffset(index) != parent.offset ||
+            parent.table == nullptr)
+            return Fail(
+                "interface parent subtable offset does not match its "
+                "lowering plan");
+        auto* parentType =
+            llvm::dyn_cast<llvm::StructType>(type->getElementType(index));
+        if (!ValidateInterfaceTableType(*parent.table, parentType))
+            return false;
+        ++index;
+    }
+    for (const lowering::SlotLayout& slot : layout.slots) {
+        if (structLayout->getElementOffset(index) != slot.offset ||
+            !type->getElementType(index)->isPointerTy())
+            return Fail(
+                "interface method slot offset does not match its "
+                "lowering plan");
+        ++index;
+    }
+    return true;
+}
+
+llvm::FunctionType* LlvmCodeGenerator::InterfaceSlotType(
+    const semantic::MethodContract& origin,
+    const semantic::VariadicShape* shape) {
+    if (origin.callable == nullptr || !origin.callable->HasReceiver() ||
+        origin.callable->ParameterTypes().empty()) {
+        Fail("interface slot has no receiver callable");
+        return nullptr;
+    }
+    llvm::Type* returnType = origin.callable->ReturnType().ContainsStructure()
+                                 ? llvm::Type::getVoidTy(_context)
+                                 : MapType(origin.callable->ReturnType());
+    if (returnType == nullptr) return nullptr;
+    std::vector<llvm::Type*> parameters;
+    const std::size_t explicitCount =
+        shape == nullptr ? origin.callable->ParameterTypes().size() - 1
+                         : shape->parameters.size();
+    parameters.reserve(explicitCount + 3);
+    if (origin.callable->ReturnType().ContainsStructure())
+        parameters.push_back(llvm::PointerType::getUnqual(_context));
+    llvm::Type* pointer = llvm::PointerType::getUnqual(_context);
+    parameters.push_back(pointer);
+    parameters.push_back(pointer);
+    for (std::size_t index = 0; index < explicitCount; ++index) {
+        const semantic::SemanticType parameterType =
+            shape == nullptr ? origin.callable->ParameterTypes()[index + 1]
+                             : shape->parameters[index];
+        llvm::Type* parameter = MapType(parameterType);
+        if (parameter == nullptr) return nullptr;
+        parameters.push_back(parameter);
+    }
+    return llvm::FunctionType::get(returnType, parameters, false);
+}
+
+llvm::Function* LlvmCodeGenerator::InterfaceProviderThunk(
+    const lowering::EffectiveInterfaceProvider& provider) {
+    if (provider.slot.origin == nullptr ||
+        provider.slot.origin->callable == nullptr ||
+        provider.function == nullptr || provider.dispatchTarget == nullptr)
+        return Fail("interface provider is incomplete"), nullptr;
+
+    std::string name;
+    try {
+        name = InterfaceProviderThunkName(provider);
+    } catch (const std::logic_error& error) {
+        return Fail(error.what()), nullptr;
+    }
+    llvm::FunctionType* type = InterfaceSlotType(
+        *provider.slot.origin,
+        provider.slot.shape ? &*provider.slot.shape : nullptr);
+    if (type == nullptr) return nullptr;
+    llvm::Function* thunk = _module->getFunction(name);
+    if (thunk != nullptr) {
+        if (thunk->getFunctionType() != type)
+            return Fail("conflicting interface provider thunk type"), nullptr;
+        return thunk;
+    }
+
+    const auto target = _functions.find(provider.dispatchTarget);
+    if (target == _functions.end())
+        return Fail("interface provider function was not declared"), nullptr;
+    llvm::Function* function = target->second;
+    thunk = llvm::Function::Create(type, llvm::GlobalValue::LinkOnceODRLinkage,
+                                   name, *_module);
+    thunk->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    thunk->addFnAttr(llvm::Attribute::AlwaysInline);
+    ApplyOdrComdat(*_module, *thunk);
+
+    const bool hasReturnStorage =
+        provider.slot.origin->callable->ReturnType().ContainsStructure();
+    const std::size_t dataIndex = hasReturnStorage ? 1 : 0;
+    const std::size_t tableIndex = dataIndex + 1;
+    if (tableIndex >= thunk->arg_size() ||
+        !thunk->getArg(dataIndex)->getType()->isPointerTy() ||
+        !thunk->getArg(tableIndex)->getType()->isPointerTy() ||
+        function->arg_size() + 1 != thunk->arg_size())
+        return Fail("interface provider thunk has an invalid receiver ABI"),
+               nullptr;
+
+    llvm::BasicBlock* entry =
+        llvm::BasicBlock::Create(_context, "entry", thunk);
+    _builder.SetInsertPoint(entry);
+    std::vector<llvm::Value*> arguments;
+    arguments.reserve(function->arg_size());
+    if (hasReturnStorage) arguments.push_back(thunk->getArg(0));
+    llvm::Value* data = thunk->getArg(dataIndex);
+    llvm::Value* table = thunk->getArg(tableIndex);
+    if (provider.kind == lowering::InterfaceProviderKind::ConcreteThunk) {
+        arguments.push_back(data);
+    } else {
+        llvm::Value* adjustedTable = table;
+        if (provider.kind == lowering::InterfaceProviderKind::AdjustmentThunk) {
+            if (provider.tableAdjustment == 0)
+                return Fail("interface adjustment thunk has a zero adjustment"),
+                       nullptr;
+            auto* indexType = llvm::IntegerType::get(
+                _context, _module->getDataLayout().getIndexSizeInBits(0));
+            llvm::Value* adjustment = llvm::ConstantInt::get(
+                indexType, provider.tableAdjustment, true);
+            adjustedTable = _builder.CreateInBoundsGEP(
+                llvm::Type::getInt8Ty(_context), table, adjustment,
+                "interface.table.adjusted");
+        } else if (provider.kind !=
+                   lowering::InterfaceProviderKind::InterfaceBody) {
+            return Fail("unknown interface provider adapter kind"), nullptr;
+        }
+        arguments.push_back(CreateInterfaceReference(data, adjustedTable));
+    }
+    if (arguments.back() == nullptr) return nullptr;
+    for (std::size_t index = tableIndex + 1; index < thunk->arg_size(); ++index)
+        arguments.push_back(thunk->getArg(index));
+
+    for (std::size_t index = 0; index < arguments.size(); ++index)
+        if (arguments[index]->getType() != function->getArg(index)->getType())
+            return Fail("interface provider thunk argument ABI mismatch"),
+                   nullptr;
+    if (function->getReturnType() != thunk->getReturnType())
+        return Fail("interface provider thunk result ABI mismatch"), nullptr;
+
+    llvm::CallInst* call = _builder.CreateCall(function, arguments);
+    call->setTailCallKind(llvm::CallInst::TCK_Tail);
+    if (call->getType()->isVoidTy())
+        _builder.CreateRetVoid();
+    else
+        _builder.CreateRet(call);
+    return thunk;
+}
+
+llvm::Function* LlvmCodeGenerator::InterfaceProviderEntry(
+    const lowering::EffectiveInterfaceProvider& provider) {
+    if (provider.function == nullptr)
+        return Fail("interface table slot has no provider"), nullptr;
+    return InterfaceProviderThunk(provider);
+}
+
+llvm::Constant* LlvmCodeGenerator::InterfaceTableInitializer(
+    const lowering::InterfaceTablePlan& plan,
+    const lowering::InterfaceTableLayout& layout) {
+    llvm::StructType* type = InterfaceTableType(layout);
+    if (type == nullptr) return nullptr;
+    std::vector<llvm::Constant*> fields;
+    fields.reserve(layout.parents.size() + layout.slots.size());
+    for (const lowering::ParentLayout& parent : layout.parents) {
+        if (parent.table == nullptr)
+            return Fail("interface table parent has no layout"), nullptr;
+        llvm::Constant* initializer =
+            InterfaceTableInitializer(plan, *parent.table);
+        if (initializer == nullptr) return nullptr;
+        fields.push_back(initializer);
+    }
+    for (const lowering::SlotLayout& slot : layout.slots) {
+        if (slot.slot.origin == nullptr)
+            return Fail("interface table slot has no canonical origin"),
+                   nullptr;
+        const lowering::EffectiveInterfaceProvider* provider =
+            plan.providerMap.Find(*slot.slot.origin, slot.slot.shape
+                                                         ? &*slot.slot.shape
+                                                         : nullptr);
+        if (provider == nullptr)
+            return Fail("interface table slot has no provider mapping"),
+                   nullptr;
+        llvm::Function* entry = InterfaceProviderEntry(*provider);
+        if (entry == nullptr) return nullptr;
+        fields.push_back(entry);
+    }
+    return llvm::ConstantStruct::get(type, fields);
+}
+
+bool LlvmCodeGenerator::RecordInterfaceDispatchLayout(
+    const lowering::InterfaceTableLayout& layout,
+    llvm::StructType* materializedType) {
+    if (layout.interfaceType == nullptr || materializedType == nullptr)
+        return Fail("cannot record an incomplete interface dispatch layout");
+    const llvm::DataLayout& dataLayout = _module->getDataLayout();
+    const auto recordDispatchSlots =
+        [&](const auto& self, const lowering::InterfaceTableLayout& current,
+            llvm::StructType* currentType, std::size_t baseOffset) -> bool {
+        if (currentType == nullptr) {
+            if (current.size != 0 || !current.slots.empty())
+                return Fail(
+                    "non-empty interface dispatch layout has no LLVM type");
+            return true;
+        }
+        const llvm::StructLayout* currentLayout =
+            dataLayout.getStructLayout(currentType);
+        for (std::size_t index = 0; index < current.parents.size(); ++index) {
+            const lowering::ParentLayout& parent = current.parents[index];
+            if (parent.table == nullptr)
+                return Fail("interface dispatch parent has no layout");
+            auto* parentType = llvm::dyn_cast<llvm::StructType>(
+                currentType->getElementType(index));
+            if (parentType == nullptr)
+                return Fail("interface dispatch parent is not a table");
+            if (!self(self, *parent.table, parentType,
+                      baseOffset + currentLayout->getElementOffset(index)))
+                return false;
+        }
+        for (std::size_t index = 0; index < current.slots.size(); ++index) {
+            const lowering::SlotLayout& slot = current.slots[index];
+            if (slot.slot.origin == nullptr)
+                return Fail("interface dispatch slot has no canonical origin");
+            const std::size_t elementIndex = current.parents.size() + index;
+            const InterfaceDispatchSlotLocation dispatch{
+                baseOffset + currentLayout->getElementOffset(elementIndex),
+                baseOffset};
+            const std::string key =
+                slot.slot.shape ? slot.slot.shape->key : std::string{};
+            const auto [found, added] =
+                _interfaceDispatchSlots[layout.interfaceType][slot.slot.origin]
+                    .emplace(key, dispatch);
+            if (!added &&
+                (found->second.byteOffset != dispatch.byteOffset ||
+                 found->second.tableAdjustment != dispatch.tableAdjustment))
+                return Fail(
+                    "interface dispatch slot has conflicting materialized "
+                    "offsets");
+        }
+        return true;
+    };
+    return recordDispatchSlots(recordDispatchSlots, layout, materializedType,
+                               0);
+}
+
+bool LlvmCodeGenerator::RecordInterfaceTableLayout(
+    const void* concreteIdentity, llvm::GlobalVariable* storage,
+    llvm::StructType* aggregateType, std::size_t rootIndex,
+    std::size_t rootOffset, const lowering::InterfaceTableLayout& layout,
+    llvm::StructType* materializedType) {
+    if (concreteIdentity == nullptr || storage == nullptr ||
+        layout.interfaceType == nullptr)
+        return Fail("cannot record an incomplete interface table location");
+
+    const bool empty = layout.size == 0;
+    InterfaceTableLocation location{empty ? EmptyInterfaceTable() : storage,
+                                    empty ? nullptr : aggregateType,
+                                    empty ? 0 : rootIndex,
+                                    empty ? 0 : rootOffset, empty};
+    const auto [existing, inserted] =
+        _interfaceTables[concreteIdentity].emplace(layout.interfaceType,
+                                                   location);
+    if (!inserted &&
+        (existing->second.storage != location.storage ||
+         existing->second.byteOffset != location.byteOffset ||
+         existing->second.usesEmptySentinel != location.usesEmptySentinel))
+        return Fail("interface table has conflicting materialized locations");
+
+    if (materializedType != nullptr &&
+        !RecordInterfaceDispatchLayout(layout, materializedType))
+        return false;
+
+    const llvm::DataLayout& dataLayout = _module->getDataLayout();
+    const auto recordUpcasts =
+        [&](const auto& self, const lowering::InterfaceTableLayout& current,
+            llvm::StructType* currentType, std::ptrdiff_t adjustment) -> bool {
+        const llvm::StructLayout* currentLayout =
+            currentType == nullptr ? nullptr
+                                   : dataLayout.getStructLayout(currentType);
+        for (std::size_t index = 0; index < current.parents.size(); ++index) {
+            const lowering::ParentLayout& parent = current.parents[index];
+            if (parent.interfaceType == nullptr || parent.table == nullptr)
+                return Fail("interface parent has no materialized layout");
+            llvm::StructType* parentType = nullptr;
+            std::ptrdiff_t parentAdjustment = adjustment;
+            if (currentLayout != nullptr) {
+                parentAdjustment += static_cast<std::ptrdiff_t>(
+                    currentLayout->getElementOffset(index));
+                parentType = llvm::dyn_cast<llvm::StructType>(
+                    currentType->getElementType(index));
+                if (parentType == nullptr)
+                    return Fail("interface parent materialized as a non-table");
+            }
+            const InterfaceUpcastLocation upcast{
+                parent.table->size == 0 ? 0 : parentAdjustment,
+                parent.table->size == 0};
+            const auto [found, added] =
+                _interfaceUpcasts[layout.interfaceType].emplace(
+                    parent.interfaceType, upcast);
+            if (!added &&
+                (found->second.tableAdjustment != upcast.tableAdjustment ||
+                 found->second.usesEmptySentinel != upcast.usesEmptySentinel))
+                return Fail(
+                    "interface upcast has conflicting materialized "
+                    "offsets");
+            if (!self(self, *parent.table, parentType, parentAdjustment))
+                return false;
+        }
+        return true;
+    };
+    if (!recordUpcasts(recordUpcasts, layout, materializedType, 0))
+        return false;
+
+    const llvm::StructLayout* llvmLayout =
+        materializedType == nullptr
+            ? nullptr
+            : dataLayout.getStructLayout(materializedType);
+    for (std::size_t index = 0; index < layout.parents.size(); ++index) {
+        const lowering::ParentLayout& parent = layout.parents[index];
+        if (parent.table == nullptr)
+            return Fail("interface parent has no materialized layout");
+        llvm::StructType* parentType = nullptr;
+        std::size_t parentOffset = rootOffset;
+        if (llvmLayout != nullptr) {
+            parentOffset += llvmLayout->getElementOffset(index);
+            parentType = llvm::dyn_cast<llvm::StructType>(
+                materializedType->getElementType(index));
+            if (parentType == nullptr)
+                return Fail("interface parent materialized as a non-table");
+        }
+        if (!RecordInterfaceTableLayout(concreteIdentity, storage,
+                                        aggregateType, rootIndex, parentOffset,
+                                        *parent.table, parentType))
+            return false;
+    }
+    return true;
+}
+
+llvm::Value* LlvmCodeGenerator::MaterializedInterfaceTable(
+    semantic::SemanticType concrete,
+    const semantic::InterfaceType& interfaceType) {
+    const void* identity = nullptr;
+    if (concrete.Kind() == semantic::SemanticTypeKind::Structure)
+        identity = concrete.Structure();
+    else if (concrete.Kind() == semantic::SemanticTypeKind::Enum)
+        identity = concrete.Enum();
+    if (identity == nullptr)
+        return Fail("interface cast source is not a concrete type"), nullptr;
+    const auto concreteTables = _interfaceTables.find(identity);
+    if (concreteTables == _interfaceTables.end())
+        return Fail("interface cast source has no materialized tables"),
+               nullptr;
+    const auto table = concreteTables->second.find(&interfaceType);
+    if (table == concreteTables->second.end())
+        return Fail("interface cast target has no materialized table"), nullptr;
+    const InterfaceTableLocation& location = table->second;
+    if (location.usesEmptySentinel) return location.storage;
+    auto* indexType = llvm::IntegerType::get(
+        _context, _module->getDataLayout().getIndexSizeInBits(0));
+    return _builder.CreateInBoundsGEP(
+        llvm::Type::getInt8Ty(_context), location.storage,
+        llvm::ConstantInt::get(indexType, location.byteOffset),
+        "interface.table");
+}
+
+bool LlvmCodeGenerator::DeclareInterfaceInfrastructure(
+    const lowering::BoundProgram& program) {
+    const llvm::DataLayout& dataLayout = _module->getDataLayout();
+    lowering::InterfaceLoweringPlanner planner(
+        {dataLayout.getPointerSize(0),
+         dataLayout.getPointerABIAlignment(0).value()},
+        &program.InterfaceVariadicShapes(), &program.VariadicTargets(),
+        &program.InterfaceVariadicShapeTargets());
+    for (const lowering::InterfaceTableLayout& sourceLayout :
+         program.InterfaceLayouts()) {
+        if (sourceLayout.interfaceType == nullptr)
+            return Fail("interface dispatch layout has no interface type");
+        lowering::InterfaceTableLayout layout;
+        try {
+            layout = planner.BuildLayout(*sourceLayout.interfaceType);
+        } catch (const std::logic_error& error) {
+            return Fail(error.what());
+        }
+        llvm::StructType* type = InterfaceTableType(layout);
+        if (!ValidateInterfaceTableType(layout, type) ||
+            !RecordInterfaceDispatchLayout(layout, type))
+            return false;
+    }
+
+    std::unordered_set<const void*> emittedConcreteTypes;
+    const auto& sourcePlans = program.InterfaceTables();
+    std::size_t sourceIndex = 0;
+    while (sourceIndex < sourcePlans.size()) {
+        const lowering::ConcreteInterfaceType& concrete =
+            sourcePlans[sourceIndex].providerMap.concrete;
+        const void* concreteIdentity = ConcreteInterfaceIdentity(concrete);
+        if (concreteIdentity == nullptr)
+            return Fail("interface table plan has no concrete type");
+        if (!emittedConcreteTypes.insert(concreteIdentity).second)
+            return Fail(
+                "interface table plans for a concrete type are not "
+                "contiguous");
+
+        std::vector<lowering::InterfaceTablePlan> plans;
+        while (sourceIndex < sourcePlans.size() &&
+               ConcreteInterfaceIdentity(
+                   sourcePlans[sourceIndex].providerMap.concrete) ==
+                   concreteIdentity) {
+            const lowering::InterfaceTablePlan& sourcePlan =
+                sourcePlans[sourceIndex++];
+            if (sourcePlan.providerMap.root == nullptr)
+                return Fail("interface table plan has no root interface");
+            try {
+                if (concrete.kind == lowering::ConcreteTypeKind::Structure &&
+                    concrete.structure != nullptr)
+                    plans.push_back(planner.BuildPlan(
+                        *concrete.structure, *sourcePlan.providerMap.root));
+                else if (concrete.kind == lowering::ConcreteTypeKind::Enum &&
+                         concrete.enumeration != nullptr)
+                    plans.push_back(planner.BuildPlan(
+                        *concrete.enumeration, *sourcePlan.providerMap.root));
+                else
+                    return Fail("interface table plan has no concrete type");
+            } catch (const std::logic_error& error) {
+                return Fail(error.what());
+            }
+        }
+
+        std::vector<const lowering::InterfaceTablePlan*> storedPlans;
+        std::vector<llvm::Type*> rootTypes;
+        for (const lowering::InterfaceTablePlan& plan : plans) {
+            if (plan.layout.size == 0) {
+                llvm::GlobalVariable* sentinel = EmptyInterfaceTable();
+                if (!RecordInterfaceTableLayout(concreteIdentity, sentinel,
+                                                nullptr, 0, 0, plan.layout))
+                    return false;
+                continue;
+            }
+            llvm::StructType* rootType = InterfaceTableType(plan.layout);
+            if (!ValidateInterfaceTableType(plan.layout, rootType))
+                return false;
+            storedPlans.push_back(&plan);
+            rootTypes.push_back(rootType);
+        }
+        if (storedPlans.empty()) continue;
+
+        const std::string name = InterfaceTableName(concrete);
+        if (_module->getNamedGlobal(name) != nullptr)
+            return Fail("duplicate interface table global '" + name + "'");
+        llvm::StructType* aggregateType =
+            llvm::StructType::get(_context, rootTypes);
+        const llvm::StructLayout* aggregateLayout =
+            dataLayout.getStructLayout(aggregateType);
+        std::vector<llvm::Constant*> initializers;
+        initializers.reserve(storedPlans.size());
+        for (std::size_t rootIndex = 0; rootIndex < storedPlans.size();
+             ++rootIndex) {
+            llvm::Constant* initializer = InterfaceTableInitializer(
+                *storedPlans[rootIndex], storedPlans[rootIndex]->layout);
+            if (initializer == nullptr) return false;
+            initializers.push_back(initializer);
+        }
+
+        auto* table = new llvm::GlobalVariable(
+            *_module, aggregateType, true,
+            llvm::GlobalValue::LinkOnceODRLinkage,
+            llvm::ConstantStruct::get(aggregateType, initializers), name);
+        table->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        table->setAlignment(aggregateLayout->getAlignment());
+        ApplyOdrComdat(*_module, *table);
+        for (std::size_t rootIndex = 0; rootIndex < storedPlans.size();
+             ++rootIndex) {
+            if (!RecordInterfaceTableLayout(
+                    concreteIdentity, table, aggregateType, rootIndex,
+                    aggregateLayout->getElementOffset(rootIndex),
+                    storedPlans[rootIndex]->layout,
+                    llvm::cast<llvm::StructType>(rootTypes[rootIndex])))
+                return false;
+        }
+    }
+    return true;
 }
 
 llvm::StructType* LlvmCodeGenerator::StringViewType() {
@@ -342,11 +1043,16 @@ llvm::AllocaInst* LlvmCodeGenerator::CreateOwnedStringTemporary(
 llvm::Value* LlvmCodeGenerator::EmitValueCopy(llvm::Value* value,
                                               semantic::SemanticType type,
                                               bool temporary) {
-    if (type.OwnsStorage() && !type.IsCopyable()) {
+    if ((type.OwnsStorage() || type.ContainsStructure()) &&
+        !type.IsCopyable()) {
         const auto fresh = _freshOwnedValues.find(value);
         if (fresh != _freshOwnedValues.end()) {
-            _builder.CreateStore(llvm::Constant::getNullValue(MapType(type)),
-                                 fresh->second);
+            if (type.ContainsStructure())
+                _builder.CreateStore(llvm::ConstantInt::getFalse(_context),
+                                     LifetimeFlag(fresh->second));
+            else
+                _builder.CreateStore(
+                    llvm::Constant::getNullValue(MapType(type)), fresh->second);
             _freshOwnedValues.erase(fresh);
             return value;
         }
@@ -592,6 +1298,7 @@ void LlvmCodeGenerator::InitializeDeferredScope(const CleanupScope& scope) {
 
 bool LlvmCodeGenerator::EmitDefer(
     const lowering::BoundDeferStatement& statement) {
+    PendingOwnerScope pending(_pendingOwners);
     const CleanupScope& scope = *_cleanupScopes.back();
     std::size_t site = 0;
     while (scope.deferredCalls[site].statement != &statement) ++site;
@@ -608,6 +1315,13 @@ bool LlvmCodeGenerator::EmitDefer(
             static_cast<const lowering::BoundIndirectCallExpression&>(call);
         captures.push_back(&indirect.Callee());
         for (const auto& argument : indirect.Arguments())
+            captures.push_back(argument.get());
+    } else if (call.Kind() ==
+               lowering::BoundNodeKind::InterfaceCallExpression) {
+        const auto& interfaceCall =
+            static_cast<const lowering::BoundInterfaceCallExpression&>(call);
+        captures.push_back(&interfaceCall.Receiver());
+        for (const auto& argument : interfaceCall.Arguments())
             captures.push_back(argument.get());
     } else {
         return Fail("unsupported deferred call");
@@ -630,6 +1344,10 @@ bool LlvmCodeGenerator::EmitDefer(
              type.ContainsStructure()) &&
             !deferred.captureOwnershipTransfers[index])
             value = EmitValueCopy(value, type, false);
+        HoldPending(value, type.Kind() == semantic::SemanticTypeKind::StringView
+                               ? semantic::SemanticType(
+                                     semantic::SemanticTypeKind::String)
+                               : type);
         captured.push_back(value);
     }
     // This alloca is deliberately at registration, not in the entry block:
@@ -712,7 +1430,7 @@ bool LlvmCodeGenerator::EmitDeferredCalls(const CleanupScope& scope) {
             }
             captured.push_back(value);
         }
-        if (deferred.indirect) {
+        if (deferred.kind == DeferredCallKind::Indirect) {
             const auto& indirect =
                 static_cast<const lowering::BoundIndirectCallExpression&>(call);
             const auto& signature = indirect.Callee().Type().Signature();
@@ -742,6 +1460,77 @@ bool LlvmCodeGenerator::EmitDeferredCalls(const CleanupScope& scope) {
                 EmitDestroyAt(resultStorage, signature.result);
             else
                 EmitValueDestroy(result, signature.result);
+        } else if (deferred.kind == DeferredCallKind::Interface) {
+            const auto& interfaceCall =
+                static_cast<const lowering::BoundInterfaceCallExpression&>(
+                    call);
+            const semantic::MethodContract& contract = interfaceCall.Contract();
+            const semantic::MethodContract* origin = &contract;
+            while (origin->inherited != nullptr) origin = origin->inherited;
+            const semantic::InterfaceType* interfaceType =
+                interfaceCall.Receiver().Type().Target()->Interface();
+            const auto interfaceSlots =
+                _interfaceDispatchSlots.find(interfaceType);
+            if (interfaceSlots == _interfaceDispatchSlots.end())
+                return Fail(
+                    "deferred interface dispatch type has no materialized "
+                    "slots");
+            const auto family = interfaceSlots->second.find(origin);
+            if (family == interfaceSlots->second.end())
+                return Fail(
+                    "deferred interface method has no materialized slot");
+            const std::string shapeKey = interfaceCall.Shape() == nullptr
+                                             ? std::string{}
+                                             : interfaceCall.Shape()->key;
+            const auto slot = family->second.find(shapeKey);
+            if (slot == family->second.end())
+                return Fail(
+                    "deferred interface method shape has no materialized "
+                    "slot");
+
+            llvm::Value* receiver = captured.front();
+            llvm::Value* data = InterfaceReferenceData(receiver);
+            llvm::Value* table = InterfaceReferenceTable(receiver);
+            if (data == nullptr || table == nullptr) return false;
+            auto* indexType = llvm::IntegerType::get(
+                _context, _module->getDataLayout().getIndexSizeInBits(0));
+            llvm::Value* slotAddress = _builder.CreateInBoundsGEP(
+                llvm::Type::getInt8Ty(_context), table,
+                llvm::ConstantInt::get(indexType, slot->second.byteOffset),
+                "defer.interface.slot.address");
+            llvm::Value* target =
+                _builder.CreateLoad(llvm::PointerType::getUnqual(_context),
+                                    slotAddress, "defer.interface.slot");
+            llvm::Value* dispatchTable = table;
+            if (slot->second.tableAdjustment != 0)
+                dispatchTable = _builder.CreateInBoundsGEP(
+                    llvm::Type::getInt8Ty(_context), table,
+                    llvm::ConstantInt::get(indexType,
+                                           slot->second.tableAdjustment),
+                    "defer.interface.table");
+
+            std::vector<llvm::Value*> arguments;
+            llvm::AllocaInst* resultStorage = nullptr;
+            if (contract.result.ContainsStructure()) {
+                resultStorage = CreateTemporaryAlloca(MapType(contract.result),
+                                                      "defer.result");
+                arguments.push_back(resultStorage);
+            }
+            arguments.push_back(data);
+            arguments.push_back(dispatchTable);
+            arguments.insert(arguments.end(), captured.begin() + 1,
+                             captured.end());
+            llvm::Value* result = _builder.CreateCall(
+                InterfaceSlotType(*origin, interfaceCall.Shape()), target,
+                arguments,
+                contract.result.Kind() == semantic::SemanticTypeKind::Void ||
+                        contract.result.ContainsStructure()
+                    ? ""
+                    : "defer.interface.result");
+            if (resultStorage != nullptr)
+                EmitDestroyAt(resultStorage, contract.result);
+            else
+                EmitValueDestroy(result, contract.result);
         } else {
             const auto& direct =
                 static_cast<const lowering::BoundCallExpression&>(call);
@@ -769,7 +1558,8 @@ bool LlvmCodeGenerator::EmitDeferredCalls(const CleanupScope& scope) {
                 EmitValueDestroy(result, direct.Type());
             }
         }
-        const std::size_t firstArgument = deferred.indirect ? 1 : 0;
+        const std::size_t firstArgument =
+            deferred.kind == DeferredCallKind::Direct ? 0 : 1;
         for (std::size_t i = captured.size(); i > firstArgument; --i)
             if ((deferred.captureTypes[i - 1].Kind() ==
                      semantic::SemanticTypeKind::Tuple ||
@@ -1261,11 +2051,15 @@ llvm::Value* LlvmCodeGenerator::EmitBuiltInStringFormat(
     return value;
 }
 
-llvm::Value* LlvmCodeGenerator::EmitCrash(llvm::Value* message,
-                                          source::SourceRange range) {
-    const std::string functionName = _currentFunctionSymbol == nullptr
-                                         ? "<unknown>"
-                                         : _currentFunctionSymbol->Name();
+std::vector<llvm::Value*> LlvmCodeGenerator::EmitSourceLocationArguments(
+    source::SourceRange range) {
+    if (_currentProgram != nullptr)
+        range = _currentProgram->SourceOrigin(range);
+    const std::string functionName =
+        _currentFunctionSymbol == nullptr ? "<unknown>"
+        : _currentFunctionSymbol->Declaration() != nullptr
+            ? _currentFunctionSymbol->Declaration()->Name()
+            : _currentFunctionSymbol->Name();
     const lowering::BoundLiteralExpression fileLiteral(
         range, semantic::SemanticType(semantic::SemanticTypeKind::StringView),
         range.start.file);
@@ -1274,7 +2068,25 @@ llvm::Value* LlvmCodeGenerator::EmitCrash(llvm::Value* message,
         functionName);
     llvm::Value* file = EmitLiteral(fileLiteral);
     llvm::Value* function = EmitLiteral(functionLiteral);
-    if (file == nullptr || function == nullptr) return nullptr;
+    if (file == nullptr || function == nullptr) return {};
+
+    auto* lineType = llvm::Type::getInt32Ty(_context);
+    return {_builder.CreateExtractValue(file, 0),
+            _builder.CreateExtractValue(file, 1),
+            _builder.CreateExtractValue(function, 0),
+            _builder.CreateExtractValue(function, 1),
+            llvm::ConstantInt::get(lineType, range.start.line),
+            llvm::ConstantInt::get(lineType, range.start.column)};
+}
+
+llvm::Value* LlvmCodeGenerator::EmitCrash(llvm::Value* message,
+                                          source::SourceRange range) {
+    std::vector<llvm::Value*> arguments{
+        _builder.CreateExtractValue(message, 0),
+        _builder.CreateExtractValue(message, 1)};
+    std::vector<llvm::Value*> location = EmitSourceLocationArguments(range);
+    if (location.empty()) return nullptr;
+    arguments.insert(arguments.end(), location.begin(), location.end());
 
     auto* sizeType =
         MapType(semantic::SemanticType(semantic::SemanticTypeKind::USize));
@@ -1292,15 +2104,7 @@ llvm::Value* LlvmCodeGenerator::EmitCrash(llvm::Value* message,
         functionValue->addFnAttr(llvm::Attribute::NoReturn);
         functionValue->addFnAttr(llvm::Attribute::Cold);
     }
-    llvm::CallInst* call = _builder.CreateCall(
-        crash, {_builder.CreateExtractValue(message, 0),
-                _builder.CreateExtractValue(message, 1),
-                _builder.CreateExtractValue(file, 0),
-                _builder.CreateExtractValue(file, 1),
-                _builder.CreateExtractValue(function, 0),
-                _builder.CreateExtractValue(function, 1),
-                llvm::ConstantInt::get(lineType, range.start.line),
-                llvm::ConstantInt::get(lineType, range.start.column)});
+    llvm::CallInst* call = _builder.CreateCall(crash, arguments);
     call->setDoesNotReturn();
     _builder.CreateUnreachable();
     return call;
@@ -1537,32 +2341,17 @@ llvm::Value* LlvmCodeGenerator::EmitStringViewOperation(
 
     if (expression.Operation() == lowering::StringViewOperation::At) {
         llvm::Value* index = arguments.front();
-        llvm::Value* extendedIndex = _builder.CreateZExt(
-            index, length->getType(), "stringv.index.extended");
+        const bool signedIndex =
+            !IsUnsigned(expression.Arguments().front()->Type());
+        llvm::Value* extendedIndex =
+            signedIndex ? _builder.CreateSExt(index, length->getType(),
+                                              "stringv.index.extended")
+                        : _builder.CreateZExt(index, length->getType(),
+                                              "stringv.index.extended");
         llvm::Value* inBounds =
             _builder.CreateICmpULT(extendedIndex, length, "stringv.in.bounds");
-        auto* valid = llvm::BasicBlock::Create(_context, "stringv.at.valid",
-                                               _currentFunction);
-        auto* invalid = llvm::BasicBlock::Create(_context, "stringv.at.invalid",
-                                                 _currentFunction);
-        _builder.CreateCondBr(inBounds, valid, invalid);
-
-        // Keep the established runtime diagnostic on the cold failure path,
-        // but make the checked fast path visible to LLVM. Previously every
-        // byte access crossed the runtime ABI, preventing bounds-check
-        // elimination and dominating text-processing loops.
-        _builder.SetInsertPoint(invalid);
-        llvm::FunctionType* atType =
-            llvm::FunctionType::get(llvm::Type::getInt8Ty(_context),
-                                    {data->getType(), length->getType(),
-                                     llvm::Type::getInt32Ty(_context)},
-                                    false);
-        llvm::FunctionCallee at = _module->getOrInsertFunction(
-            "flecha_runtime_v1_string_view_at", atType);
-        _builder.CreateCall(at, {data, length, index});
-        _builder.CreateUnreachable();
-
-        _builder.SetInsertPoint(valid);
+        EmitBoundsCheck(inBounds, index, length, expression.Range(),
+                        signedIndex);
         llvm::Value* address =
             _builder.CreateInBoundsGEP(llvm::Type::getInt8Ty(_context), data,
                                        extendedIndex, "stringv.at.address");
@@ -1592,8 +2381,7 @@ llvm::Value* LlvmCodeGenerator::EmitStringViewOperation(
 }
 
 llvm::FunctionType* LlvmCodeGenerator::MapFunctionType(
-    const lowering::BoundFunction& boundFunction) {
-    const semantic::FunctionSymbol& function = boundFunction.Symbol();
+    const semantic::FunctionSymbol& function, bool hasCaptures) {
     llvm::Type* returnType = function.ReturnType().ContainsStructure()
                                  ? llvm::Type::getVoidTy(_context)
                                  : MapType(function.ReturnType());
@@ -1602,7 +2390,7 @@ llvm::FunctionType* LlvmCodeGenerator::MapFunctionType(
     parameters.reserve(function.ParameterTypes().size() + 1);
     if (function.ReturnType().ContainsStructure())
         parameters.push_back(llvm::PointerType::getUnqual(_context));
-    if (!boundFunction.Captures().empty())
+    if (hasCaptures)
         parameters.push_back(llvm::PointerType::getUnqual(_context));
     for (semantic::SemanticType parameter : function.ParameterTypes()) {
         llvm::Type* parameterType = MapType(parameter);
@@ -1610,6 +2398,12 @@ llvm::FunctionType* LlvmCodeGenerator::MapFunctionType(
         parameters.push_back(parameterType);
     }
     return llvm::FunctionType::get(returnType, parameters, false);
+}
+
+llvm::FunctionType* LlvmCodeGenerator::MapFunctionType(
+    const lowering::BoundFunction& boundFunction) {
+    return MapFunctionType(boundFunction.Symbol(),
+                           !boundFunction.Captures().empty());
 }
 
 llvm::FunctionType* LlvmCodeGenerator::MapCallableInvokeType(
@@ -1687,13 +2481,35 @@ llvm::CallInst* LlvmCodeGenerator::EmitFunctionCall(
 llvm::Value* LlvmCodeGenerator::EmitIndirectCall(
     const lowering::BoundIndirectCallExpression& expression,
     llvm::Value* destination) {
+    PendingOwnerScope pending(_pendingOwners);
     llvm::Value* callable = EmitExpression(expression.Callee());
     if (callable == nullptr) return nullptr;
     const auto& signature = expression.Callee().Type().Signature();
+    if (signature.isOnce) HoldPending(callable, expression.Callee().Type());
     llvm::Value* invoke =
         _builder.CreateExtractValue(callable, 0, "function.invoke");
     llvm::Value* environment =
         _builder.CreateExtractValue(callable, 1, "function.environment");
+    if (signature.isOnce) {
+        llvm::Value* present = _builder.CreateICmpNE(
+            invoke, llvm::Constant::getNullValue(invoke->getType()),
+            "function.present");
+        auto* valid = llvm::BasicBlock::Create(_context, "function.present",
+                                               _currentFunction);
+        auto* empty = llvm::BasicBlock::Create(_context, "function.empty",
+                                               _currentFunction);
+        _builder.CreateCondBr(present, valid, empty);
+        _builder.SetInsertPoint(empty);
+        const lowering::BoundLiteralExpression message(
+            expression.Range(),
+            semantic::SemanticType(semantic::SemanticTypeKind::StringView),
+            "called an empty once callable");
+        llvm::Value* messageValue = EmitLiteral(message);
+        if (messageValue == nullptr ||
+            EmitCrash(messageValue, expression.Range()) == nullptr)
+            return nullptr;
+        _builder.SetInsertPoint(valid);
+    }
     std::vector<llvm::Value*> arguments;
     arguments.reserve(expression.Arguments().size() + 2);
     if (signature.result.ContainsStructure()) {
@@ -1710,6 +2526,8 @@ llvm::Value* LlvmCodeGenerator::EmitIndirectCall(
             CoerceValue(value, argument.Type(), signature.parameters[index]);
         if (value == nullptr) return nullptr;
         value = EmitValueCopy(value, signature.parameters[index], true);
+        if (!signature.parameters[index].IsCopyable())
+            HoldPending(value, signature.parameters[index]);
         if (value == nullptr) return nullptr;
         arguments.push_back(value);
     }
@@ -1722,6 +2540,107 @@ llvm::Value* LlvmCodeGenerator::EmitIndirectCall(
     if (signature.isOnce)
         EmitValueDestroy(callable, expression.Callee().Type());
     return call;
+}
+
+llvm::Value* LlvmCodeGenerator::EmitInterfaceCall(
+    const lowering::BoundInterfaceCallExpression& expression,
+    llvm::Value* destination) {
+    PendingOwnerScope pending(_pendingOwners);
+    const semantic::MethodContract& contract = expression.Contract();
+    const semantic::MethodContract* origin = &contract;
+    while (origin->inherited != nullptr) origin = origin->inherited;
+    if (origin->declaredBy == nullptr || origin->callable == nullptr ||
+        contract.callable == nullptr)
+        return Fail("interface dispatch method is incomplete"), nullptr;
+
+    const semantic::SemanticType receiverType = expression.Receiver().Type();
+    if (!lowering::IsInterfaceReference(receiverType) ||
+        receiverType.Target()->Interface() == nullptr)
+        return Fail("interface dispatch requires an interface reference"),
+               nullptr;
+    const semantic::InterfaceType* interfaceType =
+        receiverType.Target()->Interface();
+    const auto interfaceSlots = _interfaceDispatchSlots.find(interfaceType);
+    if (interfaceSlots == _interfaceDispatchSlots.end())
+        return Fail("interface dispatch type has no materialized slots"),
+               nullptr;
+    const auto family = interfaceSlots->second.find(origin);
+    if (family == interfaceSlots->second.end())
+        return Fail("interface dispatch method has no materialized slot"),
+               nullptr;
+    const std::string shapeKey =
+        expression.Shape() == nullptr ? std::string{} : expression.Shape()->key;
+    const auto slot = family->second.find(shapeKey);
+    if (slot == family->second.end())
+        return Fail("interface dispatch shape has no materialized slot"),
+               nullptr;
+
+    llvm::Value* receiver = EmitExpression(expression.Receiver());
+    if (receiver == nullptr) return nullptr;
+    llvm::Value* data = InterfaceReferenceData(receiver);
+    llvm::Value* table = InterfaceReferenceTable(receiver);
+    if (data == nullptr || table == nullptr) return nullptr;
+
+    auto* indexType = llvm::IntegerType::get(
+        _context, _module->getDataLayout().getIndexSizeInBits(0));
+    llvm::Value* slotAddress = _builder.CreateInBoundsGEP(
+        llvm::Type::getInt8Ty(_context), table,
+        llvm::ConstantInt::get(indexType, slot->second.byteOffset),
+        "interface.slot.address");
+    llvm::Type* pointer = llvm::PointerType::getUnqual(_context);
+    llvm::Value* target =
+        _builder.CreateLoad(pointer, slotAddress, "interface.slot");
+
+    llvm::Value* dispatchTable = table;
+    if (slot->second.tableAdjustment != 0)
+        dispatchTable = _builder.CreateInBoundsGEP(
+            llvm::Type::getInt8Ty(_context), table,
+            llvm::ConstantInt::get(indexType, slot->second.tableAdjustment),
+            "interface.dispatch.table");
+
+    const auto& fixedParameterTypes = contract.callable->ParameterTypes();
+    const semantic::VariadicShape* shape = expression.Shape();
+    if ((shape == nullptr &&
+         fixedParameterTypes.size() != expression.Arguments().size() + 1) ||
+        (shape != nullptr &&
+         shape->parameters.size() != expression.Arguments().size()))
+        return Fail("interface dispatch argument count does not match method"),
+               nullptr;
+    std::vector<llvm::Value*> arguments;
+    arguments.reserve(expression.Arguments().size() + 3);
+    if (contract.result.ContainsStructure()) {
+        if (destination == nullptr)
+            return Fail("interface aggregate result has no destination"),
+                   nullptr;
+        arguments.push_back(destination);
+    }
+    arguments.push_back(data);
+    arguments.push_back(dispatchTable);
+    for (std::size_t index = 0; index < expression.Arguments().size();
+         ++index) {
+        const lowering::BoundExpression& argument =
+            *expression.Arguments()[index];
+        const semantic::SemanticType parameterType =
+            shape == nullptr ? fixedParameterTypes[index + 1]
+                             : shape->parameters[index];
+        llvm::Value* value = EmitExpression(argument);
+        if (value == nullptr) return nullptr;
+        value = CoerceValue(value, argument.Type(), parameterType);
+        if (value == nullptr) return nullptr;
+        value = EmitValueCopy(value, parameterType, true);
+        if (!parameterType.IsCopyable()) HoldPending(value, parameterType);
+        if (value == nullptr) return nullptr;
+        arguments.push_back(value);
+    }
+
+    llvm::FunctionType* type = InterfaceSlotType(*origin, shape);
+    if (type == nullptr) return nullptr;
+    return _builder.CreateCall(
+        type, target, arguments,
+        contract.result.Kind() == semantic::SemanticTypeKind::Void ||
+                contract.result.ContainsStructure()
+            ? ""
+            : "interface.dispatch");
 }
 
 bool LlvmCodeGenerator::DeclareFunctions(
@@ -1742,6 +2661,12 @@ bool LlvmCodeGenerator::DeclareFunctions(
             function = llvm::Function::Create(
                 type, llvm::Function::ExternalLinkage, linkName, *_module);
         ApplyExternAttributes(symbol, *function);
+        if (symbol.Declaration() != nullptr &&
+            symbol.Declaration()->HasModifier(core::FunctionModifier::Inline))
+            function->addFnAttr(llvm::Attribute::AlwaysInline);
+        if (symbol.Declaration() != nullptr &&
+            symbol.Declaration()->HasModifier(core::FunctionModifier::NoInline))
+            function->addFnAttr(llvm::Attribute::NoInline);
         _functions.emplace(&symbol, function);
         // Keep the parameterless Flecha entry signature independent from the C
         // ABI. The wrapper records argc/argv before invoking the source main.
@@ -2236,9 +3161,9 @@ void LlvmCodeGenerator::CollectPositionScopePaths(
                     ? StringType()
                     : MapType(type));
         };
-        const bool indirect =
-            call.Kind() == lowering::BoundNodeKind::IndirectCallExpression;
-        if (indirect) {
+        DeferredCallKind kind = DeferredCallKind::Direct;
+        if (call.Kind() == lowering::BoundNodeKind::IndirectCallExpression) {
+            kind = DeferredCallKind::Indirect;
             const auto& value =
                 static_cast<const lowering::BoundIndirectCallExpression&>(call);
             addCapture(value.Callee(), value.Callee().Type());
@@ -2246,6 +3171,22 @@ void LlvmCodeGenerator::CollectPositionScopePaths(
                  ++index)
                 addCapture(*value.Arguments()[index],
                            value.Callee().Type().Signature().parameters[index]);
+        } else if (call.Kind() ==
+                   lowering::BoundNodeKind::InterfaceCallExpression) {
+            kind = DeferredCallKind::Interface;
+            const auto& value =
+                static_cast<const lowering::BoundInterfaceCallExpression&>(
+                    call);
+            addCapture(value.Receiver(), value.Receiver().Type());
+            const auto& parameters =
+                value.Contract().callable->ParameterTypes();
+            for (std::size_t index = 0; index < value.Arguments().size();
+                 ++index) {
+                const semantic::SemanticType type =
+                    value.Shape() == nullptr ? parameters[index + 1]
+                                             : value.Shape()->parameters[index];
+                addCapture(*value.Arguments()[index], type);
+            }
         } else {
             const auto& direct =
                 static_cast<const lowering::BoundCallExpression&>(call);
@@ -2262,7 +3203,7 @@ void LlvmCodeGenerator::CollectPositionScopePaths(
         scope->deferredCalls.push_back(
             {&deferred, llvm::StructType::get(_context, fields),
              std::move(captureTypes), std::move(captureOwnershipTransfers),
-             indirect});
+             kind});
     }
     if (!scope->deferredCalls.empty()) {
         scope->deferredHead = CreateTemporaryAlloca(
@@ -2667,6 +3608,55 @@ llvm::Value* LlvmCodeGenerator::EmitCast(
     if (sourceType.WithoutConst() == expression.Type().WithoutConst())
         return value;
 
+    if (expression.Type().Kind() == semantic::SemanticTypeKind::Reference &&
+        expression.Type().Target()->Kind() ==
+            semantic::SemanticTypeKind::Interface) {
+        if (sourceType.Kind() != semantic::SemanticTypeKind::Reference)
+            return Fail("interface cast lowering lost its source address"),
+                   nullptr;
+        llvm::Value* data = value;
+        llvm::Value* table = nullptr;
+        const semantic::SemanticType sourceTarget = *sourceType.Target();
+        const semantic::InterfaceType& targetInterface =
+            *expression.Type().Target()->Interface();
+        if (sourceTarget.Kind() == semantic::SemanticTypeKind::Structure ||
+            sourceTarget.Kind() == semantic::SemanticTypeKind::Enum) {
+            table = MaterializedInterfaceTable(sourceTarget, targetInterface);
+        } else if (sourceTarget.Kind() ==
+                   semantic::SemanticTypeKind::Interface) {
+            data = InterfaceReferenceData(value);
+            table = InterfaceReferenceTable(value);
+            const auto origin =
+                _interfaceUpcasts.find(sourceTarget.Interface());
+            if (origin == _interfaceUpcasts.end())
+                return Fail(
+                           "interface upcast source has no materialized "
+                           "layout"),
+                       nullptr;
+            const auto target = origin->second.find(&targetInterface);
+            if (target == origin->second.end())
+                return Fail(
+                           "interface upcast target has no materialized "
+                           "offset"),
+                       nullptr;
+            if (target->second.usesEmptySentinel) {
+                table = EmptyInterfaceTable();
+            } else if (target->second.tableAdjustment != 0) {
+                auto* indexType = llvm::IntegerType::get(
+                    _context, _module->getDataLayout().getIndexSizeInBits(0));
+                table = _builder.CreateInBoundsGEP(
+                    llvm::Type::getInt8Ty(_context), table,
+                    llvm::ConstantInt::get(
+                        indexType, target->second.tableAdjustment, true),
+                    "interface.table.upcast");
+            }
+        } else {
+            return Fail("unsupported source for interface cast"), nullptr;
+        }
+        if (table == nullptr) return nullptr;
+        return CreateInterfaceReference(data, table);
+    }
+
     if (expression.Type().Kind() == semantic::SemanticTypeKind::String) {
         return EmitOwnedString(value, sourceType);
     }
@@ -2986,6 +3976,20 @@ llvm::Value* LlvmCodeGenerator::EmitBinary(
                    ? _builder.CreateNot(equal, "owner.not_equal")
                    : equal;
     }
+    if (leftType.Kind() == semantic::SemanticTypeKind::Function &&
+        rightType.Kind() == semantic::SemanticTypeKind::Function) {
+        // The type checker only admits ordinary callable equality when one
+        // operand is `none`, whose complete representation is null.
+        llvm::Value* leftInvoke =
+            _builder.CreateExtractValue(left, 0, "function.left.invoke");
+        llvm::Value* rightInvoke =
+            _builder.CreateExtractValue(right, 0, "function.right.invoke");
+        llvm::Value* equal = _builder.CreateICmpEQ(leftInvoke, rightInvoke,
+                                                   "function.empty.equal");
+        return expression.OperatorType() == TokenType::NotEqual
+                   ? _builder.CreateNot(equal, "function.empty.not_equal")
+                   : equal;
+    }
     if (leftType.Kind() == semantic::SemanticTypeKind::Structure &&
         rightType.Kind() == semantic::SemanticTypeKind::Structure &&
         (expression.OperatorType() == TokenType::Equal ||
@@ -3300,6 +4304,7 @@ llvm::Value* LlvmCodeGenerator::EmitArray(
     const lowering::BoundArrayExpression& expression) {
     llvm::Type* type = MapType(expression.Type());
     if (!expression.IsRepeat()) {
+        PendingOwnerScope pending(_pendingOwners);
         llvm::Value* result = llvm::Constant::getNullValue(type);
         unsigned index = 0;
         for (const auto& element : expression.Elements()) {
@@ -3308,6 +4313,8 @@ llvm::Value* LlvmCodeGenerator::EmitArray(
             value = CoerceValue(value, element->Type(),
                                 *expression.Type().Target());
             if (value == nullptr) return nullptr;
+            if (!expression.Type().Target()->IsCopyable())
+                HoldPending(value, *expression.Type().Target());
             result = _builder.CreateInsertValue(result, value, index++,
                                                 "array.element");
         }
@@ -3366,17 +4373,84 @@ llvm::Value* LlvmCodeGenerator::EmitArrayStorage(
     return storage;
 }
 
-void LlvmCodeGenerator::EmitBoundsCheck(llvm::Value* condition) {
+void LlvmCodeGenerator::EmitBoundsCheck(llvm::Value* condition,
+                                        llvm::Value* index, llvm::Value* length,
+                                        source::SourceRange range,
+                                        bool signedIndex) {
     llvm::BasicBlock* valid =
         llvm::BasicBlock::Create(_context, "array.in.bounds", _currentFunction);
     llvm::BasicBlock* invalid = llvm::BasicBlock::Create(
         _context, "array.out.of.bounds", _currentFunction);
     _builder.CreateCondBr(condition, valid, invalid);
     _builder.SetInsertPoint(invalid);
-    llvm::FunctionCallee trap = _module->getOrInsertFunction(
-        "llvm.trap",
-        llvm::FunctionType::get(llvm::Type::getVoidTy(_context), false));
-    _builder.CreateCall(trap);
+    auto* sizeType =
+        MapType(semantic::SemanticType(semantic::SemanticTypeKind::USize));
+    auto* indexType = llvm::Type::getInt64Ty(_context);
+    auto* signedType = llvm::Type::getInt8Ty(_context);
+    auto* pointerType = llvm::PointerType::getUnqual(_context);
+    auto* lineType = llvm::Type::getInt32Ty(_context);
+    llvm::FunctionType* boundsType = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(_context),
+        {indexType, signedType, sizeType, pointerType, sizeType, pointerType,
+         sizeType, lineType, lineType},
+        false);
+    llvm::FunctionCallee bounds = _module->getOrInsertFunction(
+        "flecha_runtime_v1_bounds_error", boundsType);
+    if (auto* functionValue =
+            llvm::dyn_cast<llvm::Function>(bounds.getCallee())) {
+        functionValue->addFnAttr(llvm::Attribute::NoReturn);
+        functionValue->addFnAttr(llvm::Attribute::Cold);
+    }
+    std::vector<llvm::Value*> arguments{
+        signedIndex ? _builder.CreateSExtOrTrunc(index, indexType)
+                    : _builder.CreateZExtOrTrunc(index, indexType),
+        llvm::ConstantInt::get(signedType, signedIndex),
+        _builder.CreateZExtOrTrunc(length, sizeType)};
+    std::vector<llvm::Value*> location = EmitSourceLocationArguments(range);
+    arguments.insert(arguments.end(), location.begin(), location.end());
+    llvm::CallInst* call = _builder.CreateCall(bounds, arguments);
+    call->setDoesNotReturn();
+    _builder.CreateUnreachable();
+    _builder.SetInsertPoint(valid);
+}
+
+void LlvmCodeGenerator::EmitSliceBoundsCheck(llvm::Value* start,
+                                             llvm::Value* end,
+                                             llvm::Value* length,
+                                             source::SourceRange range) {
+    auto* valid =
+        llvm::BasicBlock::Create(_context, "slice.in.bounds", _currentFunction);
+    auto* invalid = llvm::BasicBlock::Create(_context, "slice.out.of.bounds",
+                                             _currentFunction);
+    _builder.CreateCondBr(
+        _builder.CreateAnd(_builder.CreateICmpULE(start, end),
+                           _builder.CreateICmpULE(end, length)),
+        valid, invalid);
+    _builder.SetInsertPoint(invalid);
+    auto* sizeType =
+        MapType(semantic::SemanticType(semantic::SemanticTypeKind::USize));
+    auto* pointerType = llvm::PointerType::getUnqual(_context);
+    auto* lineType = llvm::Type::getInt32Ty(_context);
+    llvm::FunctionType* boundsType = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(_context),
+        {sizeType, sizeType, sizeType, pointerType, sizeType, pointerType,
+         sizeType, lineType, lineType},
+        false);
+    llvm::FunctionCallee bounds = _module->getOrInsertFunction(
+        "flecha_runtime_v1_slice_bounds_error", boundsType);
+    if (auto* functionValue =
+            llvm::dyn_cast<llvm::Function>(bounds.getCallee())) {
+        functionValue->addFnAttr(llvm::Attribute::NoReturn);
+        functionValue->addFnAttr(llvm::Attribute::Cold);
+    }
+    std::vector<llvm::Value*> arguments{
+        _builder.CreateZExtOrTrunc(start, sizeType),
+        _builder.CreateZExtOrTrunc(end, sizeType),
+        _builder.CreateZExtOrTrunc(length, sizeType)};
+    std::vector<llvm::Value*> location = EmitSourceLocationArguments(range);
+    arguments.insert(arguments.end(), location.begin(), location.end());
+    llvm::CallInst* call = _builder.CreateCall(bounds, arguments);
+    call->setDoesNotReturn();
     _builder.CreateUnreachable();
     _builder.SetInsertPoint(valid);
 }
@@ -3419,8 +4493,7 @@ llvm::Value* LlvmCodeGenerator::EmitSlice(
                            ? length
                            : EmitExpression(*expression.End());
     if (end == nullptr) return nullptr;
-    EmitBoundsCheck(_builder.CreateAnd(_builder.CreateICmpULE(start, end),
-                                       _builder.CreateICmpULE(end, length)));
+    EmitSliceBoundsCheck(start, end, length, expression.Range());
     data =
         receiverKind == semantic::SemanticTypeKind::Pointer
             ? _builder.CreateGEP(MapType(*expression.Type().Target()), data,
@@ -3497,7 +4570,8 @@ llvm::Value* LlvmCodeGenerator::EmitAddress(
                                             llvm::ConstantInt::get(sizeType, 1))
                        : llvm::ConstantInt::get(sizeType, 0));
         if (offset == nullptr) return nullptr;
-        EmitBoundsCheck(_builder.CreateICmpULT(offset, length));
+        EmitBoundsCheck(_builder.CreateICmpULT(offset, length), offset, length,
+                        index.Range());
         if (slice || heap)
             return _builder.CreateInBoundsGEP(
                 MapType(*index.Receiver().Type().Target()), storage, offset,
@@ -3510,6 +4584,157 @@ llvm::Value* LlvmCodeGenerator::EmitAddress(
     return EmitExpression(
         static_cast<const lowering::BoundDereferenceExpression&>(place)
             .Pointer());
+}
+
+void LlvmCodeGenerator::HoldPending(llvm::Value* value,
+                                    semantic::SemanticType type) {
+    if (type.OwnsStorage() || type.ContainsStructure())
+        _pendingOwners.emplace_back(value, type);
+}
+
+llvm::Value* LlvmCodeGenerator::EmitTry(
+    const lowering::BoundTryExpression& expression) {
+    using Kind = semantic::SemanticTypeKind;
+    const auto inputType = expression.Operand().Type();
+    llvm::Value* input = EmitExpression(expression.Operand());
+    if (!input) return nullptr;
+    if (!inputType.IsCopyable() &&
+        (inputType.OwnsStorage() || inputType.ContainsStructure()) &&
+        !_freshOwnedValues.contains(input)) {
+        // Built-in allocations yield a detached value, unlike ordinary calls.
+        auto* storage = CreateOwnedValueTemporary(inputType, "try.operand");
+        EmitValueStorageCleanup(storage, inputType);
+        _builder.CreateStore(input, storage);
+        if (inputType.ContainsStructure())
+            _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
+                                 LifetimeFlag(storage));
+        input = _builder.CreateLoad(MapType(inputType), storage);
+        _freshOwnedValues.emplace(input, storage);
+    }
+    const bool tuple = inputType.Kind() == Kind::Tuple;
+    auto errorType = tuple ? inputType.Elements().back() : inputType;
+    llvm::Value* error =
+        tuple ? _builder.CreateExtractValue(
+                    input, inputType.Elements().size() - 1, "try.error")
+              : input;
+    llvm::Value* code = errorType.Kind() == Kind::ErrorValue
+                            ? _builder.CreateExtractValue(error, 1)
+                            : error;
+    auto* success =
+        llvm::BasicBlock::Create(_context, "try.success", _currentFunction);
+    auto* failure =
+        llvm::BasicBlock::Create(_context, "try.return", _currentFunction);
+    _builder.CreateCondBr(
+        _builder.CreateICmpEQ(code,
+                              llvm::Constant::getNullValue(code->getType())),
+        success, failure);
+    _builder.SetInsertPoint(failure);
+    // These detached values precede the failing operand. They must be released
+    // before constructing defaults, which can reuse the caller's return
+    // storage.
+    for (auto it = _pendingOwners.rbegin(); it != _pendingOwners.rend(); ++it) {
+        if (it->allocation) {
+            auto release = _module->getOrInsertFunction(
+                "flecha_runtime_v1_free",
+                llvm::FunctionType::get(llvm::Type::getVoidTy(_context),
+                                        {it->value->getType()}, false));
+            _builder.CreateCall(release, {it->value});
+        } else
+            EmitValueDestroy(it->value, it->type);
+    }
+    const semantic::VariableSymbol* peekVariable = expression.PeekVariable();
+    if (expression.PeekBody() != nullptr) {
+        if (peekVariable != nullptr) {
+            error = CoerceValue(error, errorType, peekVariable->Type());
+            if (!error) return nullptr;
+            errorType = peekVariable->Type();
+            llvm::AllocaInst* storage = CreateEntryAlloca(*peekVariable);
+            if (storage == nullptr) return nullptr;
+            _builder.CreateStore(error, storage);
+            _variables.emplace(peekVariable, storage);
+        }
+        if (!_blockScopes.contains(expression.PeekBody())) {
+            std::vector<const lowering::BoundBlockStatement*> path;
+            CollectPositionScopePaths(*expression.PeekBody(), path);
+        }
+        if (!EmitBlock(*expression.PeekBody())) return nullptr;
+        if (peekVariable != nullptr) {
+            if (TerminatorOrNull(_builder.GetInsertBlock()) == nullptr)
+                error = _builder.CreateLoad(MapType(peekVariable->Type()),
+                                            _variables.at(peekVariable),
+                                            "try.peek.error");
+            _variables.erase(peekVariable);
+        }
+    }
+    if (TerminatorOrNull(_builder.GetInsertBlock()) == nullptr) {
+        const bool returnTuple = _currentReturnType.Kind() == Kind::Tuple;
+        const auto destinationError = returnTuple
+                                          ? _currentReturnType.Elements().back()
+                                          : _currentReturnType;
+        error = CoerceValue(error, errorType, destinationError);
+        if (!error) return nullptr;
+        llvm::Value* returned = error;
+        if (returnTuple) {
+            llvm::Value* storage =
+                _currentReturnType.ContainsStructure()
+                    ? _returnStorage
+                    : CreateTemporaryAlloca(MapType(_currentReturnType),
+                                            "try.return.value");
+            if (!EmitDefaultInto(storage, _currentReturnType, true))
+                return nullptr;
+            _builder.CreateStore(error,
+                                 _builder.CreateStructGEP(
+                                     MapType(_currentReturnType), storage,
+                                     _currentReturnType.Elements().size() - 1));
+            if (!_currentReturnType.ContainsStructure())
+                returned =
+                    _builder.CreateLoad(MapType(_currentReturnType), storage);
+        }
+        EmitCleanupsTo(0);
+        if (_currentReturnType.ContainsStructure())
+            _builder.CreateRetVoid();
+        else
+            _builder.CreateRet(returned);
+    }
+    _builder.SetInsertPoint(success);
+    if (!tuple)
+        return llvm::ConstantInt::get(llvm::Type::getInt8Ty(_context), 0);
+    llvm::Value* value;
+    if (inputType.Elements().size() == 2)
+        value = _builder.CreateExtractValue(input, 0, "try.value");
+    else {
+        value = llvm::PoisonValue::get(MapType(expression.Type()));
+        for (std::size_t i = 0; i + 1 < inputType.Elements().size(); ++i)
+            value = _builder.CreateInsertValue(
+                value, _builder.CreateExtractValue(input, i), i);
+    }
+    if (!expression.Type().IsCopyable() &&
+        (expression.Type().OwnsStorage() ||
+         expression.Type().ContainsStructure())) {
+        // The call temporary owns every ordinary result, including on failure.
+        // Transfer only on success; retain its cleanup on the failure edge.
+        const auto fresh = _freshOwnedValues.find(input);
+        if (fresh == _freshOwnedValues.end())
+            return Fail("try operand has no owned result storage"), nullptr;
+        if (inputType.ContainsStructure())
+            _builder.CreateStore(llvm::ConstantInt::getFalse(_context),
+                                 LifetimeFlag(fresh->second));
+        else
+            _builder.CreateStore(
+                llvm::Constant::getNullValue(MapType(inputType)),
+                fresh->second);
+        _freshOwnedValues.erase(fresh);
+        auto* storage =
+            CreateOwnedValueTemporary(expression.Type(), "try.result");
+        EmitValueStorageCleanup(storage, expression.Type());
+        _builder.CreateStore(value, storage);
+        if (expression.Type().ContainsStructure())
+            _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
+                                 LifetimeFlag(storage));
+        value = _builder.CreateLoad(MapType(expression.Type()), storage);
+        _freshOwnedValues.emplace(value, storage);
+    }
+    return value;
 }
 
 llvm::Value* LlvmCodeGenerator::EmitExpression(
@@ -3552,7 +4777,11 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
         case lowering::BoundNodeKind::SliceExpression:
             return EmitSlice(
                 static_cast<const lowering::BoundSliceExpression&>(expression));
+        case lowering::BoundNodeKind::TryExpression:
+            return EmitTry(
+                static_cast<const lowering::BoundTryExpression&>(expression));
         case lowering::BoundNodeKind::TupleExpression: {
+            PendingOwnerScope pending(_pendingOwners);
             const auto& tuple =
                 static_cast<const lowering::BoundTupleExpression&>(expression);
             llvm::Value* result = llvm::PoisonValue::get(MapType(tuple.Type()));
@@ -3564,6 +4793,8 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                                     tuple.Type().Elements()[i]);
                 if (field == nullptr) return nullptr;
                 field = EmitValueCopy(field, tuple.Type().Elements()[i], true);
+                if (!tuple.Type().Elements()[i].IsCopyable())
+                    HoldPending(field, tuple.Type().Elements()[i]);
                 result = _builder.CreateInsertValue(result, field, i);
             }
             return result;
@@ -3602,6 +4833,11 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                                          : _builder.CreateExtractValue(
                                                descriptor, 0, "slice.data");
         }
+        case lowering::BoundNodeKind::OwnedSliceOperationExpression:
+            return EmitOwnedSliceOperation(
+                static_cast<
+                    const lowering::BoundOwnedSliceOperationExpression&>(
+                    expression));
         case lowering::BoundNodeKind::AddressExpression:
             return EmitAddress(
                 static_cast<const lowering::BoundAddressExpression&>(expression)
@@ -3852,9 +5088,6 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                 }
                 return EmitStorageCall(call, arguments);
             }
-            if (call.Function().BuiltIn() ==
-                semantic::BuiltInFunction::JsonSliceAppend)
-                return EmitJsonSliceAppend(call);
             if (call.Type().ContainsStructure()) {
                 auto* storage = CreateOwnedValueTemporary(
                     call.Type(), "structure.call.result");
@@ -3862,8 +5095,13 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                 if (!EmitInto(call, storage, call.Type())) return nullptr;
                 _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
                                      LifetimeFlag(storage));
-                return _builder.CreateLoad(MapType(call.Type()), storage);
+                llvm::Value* result =
+                    _builder.CreateLoad(MapType(call.Type()), storage);
+                if (!call.Type().IsCopyable())
+                    _freshOwnedValues.emplace(result, storage);
+                return result;
             }
+            PendingOwnerScope pending(_pendingOwners);
             std::vector<llvm::Value*> arguments;
             arguments.reserve(call.Arguments().size());
             std::size_t argumentIndex = 0;
@@ -3884,6 +5122,8 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                     value = EmitValueCopy(
                         value, call.Function().ParameterTypes()[argumentIndex],
                         true);
+                if (!argument->Type().IsCopyable())
+                    HoldPending(value, argument->Type());
                 arguments.push_back(value);
                 ++argumentIndex;
             }
@@ -3941,6 +5181,35 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                 _freshOwnedValues.emplace(owned, ownedResult);
             return owned;
         }
+        case lowering::BoundNodeKind::InterfaceCallExpression: {
+            const auto& call =
+                static_cast<const lowering::BoundInterfaceCallExpression&>(
+                    expression);
+            if (call.Type().ContainsStructure()) {
+                auto* storage = CreateOwnedValueTemporary(
+                    call.Type(), "interface.call.result");
+                EmitValueStorageCleanup(storage, call.Type());
+                if (EmitInterfaceCall(call, storage) == nullptr) return nullptr;
+                _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
+                                     LifetimeFlag(storage));
+                llvm::Value* result =
+                    _builder.CreateLoad(MapType(call.Type()), storage);
+                if (!call.Type().IsCopyable())
+                    _freshOwnedValues.emplace(result, storage);
+                return result;
+            }
+            llvm::Value* result = EmitInterfaceCall(call);
+            if (!result || !call.Type().OwnsStorage()) return result;
+            auto* storage =
+                CreateOwnedValueTemporary(call.Type(), "interface.call.owner");
+            EmitValueStorageCleanup(storage, call.Type());
+            _builder.CreateStore(result, storage);
+            llvm::Value* owned = _builder.CreateLoad(
+                MapType(call.Type()), storage, "interface.call.owner.value");
+            if (!call.Type().IsCopyable())
+                _freshOwnedValues.emplace(owned, storage);
+            return owned;
+        }
         case lowering::BoundNodeKind::IndirectCallExpression: {
             const auto& call =
                 static_cast<const lowering::BoundIndirectCallExpression&>(
@@ -3952,7 +5221,11 @@ llvm::Value* LlvmCodeGenerator::EmitExpression(
                 if (!EmitIndirectCall(call, storage)) return nullptr;
                 _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
                                      LifetimeFlag(storage));
-                return _builder.CreateLoad(MapType(call.Type()), storage);
+                llvm::Value* result =
+                    _builder.CreateLoad(MapType(call.Type()), storage);
+                if (!call.Type().IsCopyable())
+                    _freshOwnedValues.emplace(result, storage);
+                return result;
             }
             llvm::Value* result = EmitIndirectCall(call);
             if (!result || !call.Type().OwnsStorage()) return result;
@@ -4140,19 +5413,53 @@ void LlvmCodeGenerator::EmitRuntimeArrayElements(
     _builder.SetInsertPoint(done);
 }
 
+llvm::Function* LlvmCodeGenerator::StructureDestroyer(
+    semantic::SemanticType type) {
+    const auto found = _structureDestroyers.find(type.Structure());
+    if (found != _structureDestroyers.end()) return found->second;
+    auto* signature = llvm::FunctionType::get(
+        llvm::Type::getVoidTy(_context),
+        {llvm::PointerType::getUnqual(_context)}, false);
+    auto* destroyer = llvm::Function::Create(
+        signature, llvm::Function::InternalLinkage,
+        type.Structure()->name + ".$structure.destroy", *_module);
+    // Publish before emitting the body so recursive edges become calls.
+    _structureDestroyers.emplace(type.Structure(), destroyer);
+    const auto savedIP = _builder.saveIP();
+    llvm::Function* savedFunction = _currentFunction;
+    _currentFunction = destroyer;
+    _builder.SetInsertPoint(
+        llvm::BasicBlock::Create(_context, "entry", destroyer));
+    EmitStructureDestroyAt(destroyer->getArg(0), type);
+    _builder.CreateRetVoid();
+    _currentFunction = savedFunction;
+    _builder.restoreIP(savedIP);
+    return destroyer;
+}
+
+void LlvmCodeGenerator::EmitStructureDestroyAt(
+    llvm::Value* storage, semantic::SemanticType type) {
+    if (type.Structure()->tear)
+        _builder.CreateCall(_functions.at(type.Structure()->tear), {storage});
+    const auto& fields = type.Structure()->fields;
+    for (std::size_t i = fields.size(); i > 0; --i)
+        if (fields[i - 1].type.OwnsStorage())
+            EmitDestroyAt(
+                _builder.CreateStructGEP(MapType(type), storage, i - 1),
+                fields[i - 1].type);
+}
+
 void LlvmCodeGenerator::EmitDestroyAt(llvm::Value* storage,
                                       semantic::SemanticType type) {
     using Kind = semantic::SemanticTypeKind;
     if (type.Kind() == Kind::Structure) {
-        if (type.Structure()->tear)
-            _builder.CreateCall(_functions.at(type.Structure()->tear),
-                                {storage});
-        const auto& fields = type.Structure()->fields;
-        for (std::size_t i = fields.size(); i > 0; --i)
-            if (fields[i - 1].type.OwnsStorage())
-                EmitDestroyAt(
-                    _builder.CreateStructGEP(MapType(type), storage, i - 1),
-                    fields[i - 1].type);
+        if (_structureDestroyers.count(type.Structure()) ||
+            !_destroyingStructures.insert(type.Structure()).second) {
+            _builder.CreateCall(StructureDestroyer(type), {storage});
+            return;
+        }
+        EmitStructureDestroyAt(storage, type);
+        _destroyingStructures.erase(type.Structure());
     } else if (type.Kind() == Kind::Tuple) {
         for (std::size_t i = type.Elements().size(); i > 0; --i)
             if (type.Elements()[i - 1].OwnsStorage())
@@ -4252,12 +5559,15 @@ bool LlvmCodeGenerator::EmitInto(const lowering::BoundExpression& expression,
                 .BuiltIn() == semantic::BuiltInFunction::StorageExtract) {
         llvm::Value* value = EmitExpression(expression);
         if (!value) return false;
+        value = EmitValueCopy(value, type, false);
+        if (!value) return false;
         _builder.CreateStore(value, destination);
         return true;
     }
     if (expression.Kind() == Node::CallExpression && type.ContainsStructure()) {
         const auto& call =
             static_cast<const lowering::BoundCallExpression&>(expression);
+        PendingOwnerScope pending(_pendingOwners);
         std::vector<llvm::Value*> arguments{destination};
         for (std::size_t i = 0; i < call.Arguments().size(); ++i) {
             llvm::Value* argument = EmitExpression(*call.Arguments()[i]);
@@ -4265,11 +5575,19 @@ bool LlvmCodeGenerator::EmitInto(const lowering::BoundExpression& expression,
             argument = CoerceValue(argument, call.Arguments()[i]->Type(),
                                    call.Function().ParameterTypes()[i]);
             if (!argument) return false;
+            if (!call.Function().ParameterTypes()[i].IsCopyable())
+                HoldPending(argument, call.Function().ParameterTypes()[i]);
             arguments.push_back(argument);
         }
         EmitFunctionCall(call.Function(), arguments);
         return true;
     }
+    if (expression.Kind() == Node::InterfaceCallExpression &&
+        type.ContainsStructure())
+        return EmitInterfaceCall(
+                   static_cast<const lowering::BoundInterfaceCallExpression&>(
+                       expression),
+                   destination) != nullptr;
     if (expression.Kind() == Node::IndirectCallExpression &&
         type.ContainsStructure())
         return EmitIndirectCall(
@@ -4284,16 +5602,20 @@ bool LlvmCodeGenerator::EmitInto(const lowering::BoundExpression& expression,
         type.ContainsStructure()) {
         const auto& tuple =
             static_cast<const lowering::BoundTupleExpression&>(expression);
-        for (std::size_t i = 0; i < tuple.Elements().size(); ++i)
-            if (!EmitInto(
-                    *tuple.Elements()[i],
-                    _builder.CreateStructGEP(MapType(type), destination, i),
-                    type.Elements()[i]))
+        PendingOwnerScope pending(_pendingOwners);
+        for (std::size_t i = 0; i < tuple.Elements().size(); ++i) {
+            llvm::Value* field =
+                _builder.CreateStructGEP(MapType(type), destination, i);
+            if (!EmitInto(*tuple.Elements()[i], field, type.Elements()[i]))
                 return false;
+            HoldPending(_builder.CreateLoad(MapType(type.Elements()[i]), field),
+                        type.Elements()[i]);
+        }
         return true;
     }
     if (expression.Kind() == Node::ArrayExpression &&
         type.ContainsStructure()) {
+        PendingOwnerScope pending(_pendingOwners);
         const auto& array =
             static_cast<const lowering::BoundArrayExpression&>(expression);
         if (array.IsRepeat() && !type.Target()->IsCopyable() &&
@@ -4329,6 +5651,8 @@ bool LlvmCodeGenerator::EmitInto(const lowering::BoundExpression& expression,
                      llvm::ConstantInt::get(indexType, i)});
                 if (!EmitInto(*array.Elements()[i], slot, *type.Target()))
                     return false;
+                HoldPending(_builder.CreateLoad(MapType(*type.Target()), slot),
+                            *type.Target());
             }
         return true;
     }
@@ -4379,6 +5703,8 @@ llvm::Value* LlvmCodeGenerator::EmitAllocation(
         success, failure);
     _builder.SetInsertPoint(success);
     if (!dynamic) {
+        PendingOwnerScope pending(_pendingOwners);
+        _pendingOwners.push_back({pointer, expression.ElementType(), true});
         if (!EmitInto(expression.Initializer(), pointer,
                       expression.ElementType()))
             return nullptr;
@@ -4418,6 +5744,9 @@ llvm::Value* LlvmCodeGenerator::EmitAllocation(
         owner = llvm::Constant::getNullValue(MapType(ownerType));
         owner = _builder.CreateInsertValue(owner, pointer, 0);
         owner = _builder.CreateInsertValue(owner, count, 1, "allocation.owner");
+        if (ownerType.Kind() == semantic::SemanticTypeKind::OwnedSlice)
+            owner = _builder.CreateInsertValue(owner, count, 2,
+                                               "allocation.capacity");
     } else {
         owner = pointer;
     }
@@ -4455,135 +5784,121 @@ llvm::Value* LlvmCodeGenerator::EmitAllocation(
     return result;
 }
 
-llvm::Value* LlvmCodeGenerator::EmitJsonSliceAppend(
-    const lowering::BoundCallExpression& expression) {
-    const semantic::SemanticType ownerType =
-        expression.Function().ParameterTypes()[0];
-    const semantic::SemanticType elementType = *ownerType.Target();
-    llvm::Value* owner = EmitExpression(*expression.Arguments()[0]);
-    llvm::Value* element = EmitExpression(*expression.Arguments()[1]);
-    if (owner == nullptr || element == nullptr) return nullptr;
-    if (elementType.IsCopyable())
-        element = EmitValueCopy(element, elementType, false);
-    if (element == nullptr) return nullptr;
+llvm::Value* LlvmCodeGenerator::EmitOwnedSliceOperation(
+    const lowering::BoundOwnedSliceOperationExpression& expression) {
+    using lowering::OwnedSliceOperation;
 
+    llvm::StructType* descriptorType =
+        llvm::cast<llvm::StructType>(MapType(expression.Receiver().Type()));
     llvm::Type* sizeType =
         MapType(semantic::SemanticType(semantic::SemanticTypeKind::USize));
-    llvm::Type* pointerType = llvm::PointerType::getUnqual(_context);
-    llvm::Type* storageType = MapType(elementType);
-    llvm::Value* oldPointer =
-        _builder.CreateExtractValue(owner, 0, "json.slice.old.data");
-    llvm::Value* oldLength =
-        _builder.CreateExtractValue(owner, 1, "json.slice.old.length");
-    llvm::Value* one = llvm::ConstantInt::get(sizeType, 1);
-    llvm::Value* newLength =
-        _builder.CreateAdd(oldLength, one, "json.slice.new.length");
+    if (expression.Operation() == OwnedSliceOperation::Capacity) {
+        llvm::Value* descriptor = EmitExpression(expression.Receiver());
+        return descriptor == nullptr ? nullptr
+                                     : _builder.CreateExtractValue(
+                                           descriptor, 2, "slice.capacity");
+    }
 
-    auto* allocate = llvm::BasicBlock::Create(
-        _context, "json.slice.append.allocate", _currentFunction);
-    auto* success = llvm::BasicBlock::Create(
-        _context, "json.slice.append.success", _currentFunction);
-    auto* failure = llvm::BasicBlock::Create(
-        _context, "json.slice.append.failure", _currentFunction);
-    auto* done = llvm::BasicBlock::Create(_context, "json.slice.append.done",
-                                          _currentFunction);
-    _builder.CreateCondBr(_builder.CreateICmpUGT(newLength, oldLength),
-                          allocate, failure);
+    llvm::Value* descriptor =
+        EmitAddress(static_cast<const lowering::BoundPlaceExpression&>(
+            expression.Receiver()));
+    if (descriptor == nullptr) return nullptr;
+    llvm::Value* dataSlot = _builder.CreateStructGEP(descriptorType, descriptor,
+                                                     0, "slice.data.slot");
+    llvm::Value* lengthSlot = _builder.CreateStructGEP(
+        descriptorType, descriptor, 1, "slice.length.slot");
+    llvm::Value* capacitySlot = _builder.CreateStructGEP(
+        descriptorType, descriptor, 2, "slice.capacity.slot");
+    llvm::Value* length =
+        _builder.CreateLoad(sizeType, lengthSlot, "slice.length");
+    const semantic::SemanticType element =
+        *expression.Receiver().Type().Target();
 
-    _builder.SetInsertPoint(allocate);
-    const llvm::DataLayout& layout = _module->getDataLayout();
-    llvm::FunctionCallee allocateArray = _module->getOrInsertFunction(
-        "flecha_runtime_v1_alloc_array",
-        llvm::FunctionType::get(pointerType, {sizeType, sizeType, sizeType},
-                                false));
-    llvm::Value* newPointer = _builder.CreateCall(
-        allocateArray,
-        {newLength,
-         llvm::ConstantInt::get(
-             sizeType, layout.getTypeAllocSize(storageType).getFixedValue()),
-         llvm::ConstantInt::get(sizeType,
-                                layout.getABITypeAlign(storageType).value())},
-        "json.slice.allocation");
-    _builder.CreateCondBr(
-        _builder.CreateICmpNE(newPointer,
-                              llvm::Constant::getNullValue(pointerType)),
-        success, failure);
+    if (expression.Operation() == OwnedSliceOperation::Clear) {
+        if (RequiresTypedDestruction(element)) {
+            llvm::Value* data = _builder.CreateLoad(
+                llvm::PointerType::getUnqual(_context), dataSlot, "slice.data");
+            EmitRuntimeArrayElements(
+                data, length, element, true,
+                [&](llvm::Value* slot) { EmitDestroyAt(slot, element); });
+        }
+        _builder.CreateStore(llvm::ConstantInt::get(sizeType, 0), lengthSlot);
+        return llvm::UndefValue::get(llvm::Type::getInt1Ty(_context));
+    }
+
+    const lowering::BoundExpression* valueExpression = expression.Value();
+    if (valueExpression == nullptr) {
+        Fail("missing owning slice append value");
+        return nullptr;
+    }
+    llvm::Value* source = nullptr;
+    llvm::Value* value = nullptr;
+    if (expression.ConditionalTransfer()) {
+        source = EmitAddress(static_cast<const lowering::BoundPlaceExpression&>(
+            *valueExpression));
+        if (source == nullptr) return nullptr;
+    } else {
+        value = EmitExpression(*valueExpression);
+        if (value == nullptr) return nullptr;
+        value = CoerceValue(value, valueExpression->Type(), element);
+        if (value == nullptr) return nullptr;
+    }
+
+    llvm::Value* capacity =
+        _builder.CreateLoad(sizeType, capacitySlot, "slice.capacity");
+    auto* success =
+        llvm::BasicBlock::Create(_context, "append.success", _currentFunction);
+    auto* failure =
+        llvm::BasicBlock::Create(_context, "append.full", _currentFunction);
+    auto* done =
+        llvm::BasicBlock::Create(_context, "append.done", _currentFunction);
+    _builder.CreateCondBr(_builder.CreateICmpULT(length, capacity), success,
+                          failure);
 
     _builder.SetInsertPoint(success);
-    auto* indexStorage =
-        CreateTemporaryAlloca(sizeType, "json.slice.append.index");
-    _builder.CreateStore(llvm::ConstantInt::get(sizeType, 0), indexStorage);
-    auto* condition = llvm::BasicBlock::Create(
-        _context, "json.slice.append.condition", _currentFunction);
-    auto* body = llvm::BasicBlock::Create(_context, "json.slice.append.body",
-                                          _currentFunction);
-    auto* moved = llvm::BasicBlock::Create(_context, "json.slice.append.moved",
-                                           _currentFunction);
-    _builder.CreateBr(condition);
-    _builder.SetInsertPoint(condition);
-    llvm::Value* index =
-        _builder.CreateLoad(sizeType, indexStorage, "json.slice.append.i");
-    _builder.CreateCondBr(_builder.CreateICmpULT(index, oldLength), body,
-                          moved);
-    _builder.SetInsertPoint(body);
-    llvm::Value* oldSlot = _builder.CreateInBoundsGEP(
-        storageType, oldPointer, index, "json.slice.old.slot");
-    llvm::Value* newSlot = _builder.CreateInBoundsGEP(
-        storageType, newPointer, index, "json.slice.new.slot");
-    _builder.CreateStore(_builder.CreateLoad(storageType, oldSlot), newSlot);
-    _builder.CreateStore(_builder.CreateAdd(index, one), indexStorage);
-    _builder.CreateBr(condition);
-
-    _builder.SetInsertPoint(moved);
-    llvm::Value* finalSlot = _builder.CreateInBoundsGEP(
-        storageType, newPointer, oldLength, "json.slice.new.element");
-    _builder.CreateStore(element, finalSlot);
-    llvm::FunctionCallee release = _module->getOrInsertFunction(
-        "flecha_runtime_v1_free",
-        llvm::FunctionType::get(llvm::Type::getVoidTy(_context), {pointerType},
-                                false));
-    _builder.CreateCall(release, {oldPointer});
-    llvm::Value* appendedOwner =
-        llvm::Constant::getNullValue(MapType(ownerType));
-    appendedOwner = _builder.CreateInsertValue(appendedOwner, newPointer, 0);
-    appendedOwner = _builder.CreateInsertValue(appendedOwner, newLength, 1,
-                                               "json.slice.append.owner");
-    llvm::Value* successful =
-        llvm::Constant::getNullValue(MapType(expression.Type()));
-    successful = _builder.CreateInsertValue(successful, appendedOwner, 0);
+    llvm::Value* data = _builder.CreateLoad(
+        llvm::PointerType::getUnqual(_context), dataSlot, "slice.data");
+    llvm::Value* destination = _builder.CreateInBoundsGEP(
+        MapType(element), data, length, "append.destination");
+    if (expression.ConditionalTransfer())
+        value = _builder.CreateLoad(MapType(element), source, "append.moved");
+    _builder.CreateStore(value, destination);
+    if (expression.ConditionalTransfer() &&
+        !EmitDefaultInto(source, element, true))
+        return nullptr;
+    _builder.CreateStore(
+        _builder.CreateAdd(length, llvm::ConstantInt::get(sizeType, 1),
+                           "append.length"),
+        lengthSlot);
+    llvm::Value* noError = llvm::Constant::getNullValue(MapType(
+        semantic::SemanticType(semantic::SemanticTypeKind::ErrorValue)));
     llvm::BasicBlock* successEnd = _builder.GetInsertBlock();
     _builder.CreateBr(done);
 
     _builder.SetInsertPoint(failure);
-    EmitValueDestroy(owner, ownerType);
-    EmitValueDestroy(element, elementType);
     llvm::GlobalVariable* identity =
-        _module->getNamedGlobal(".flecha.error.AllocationError");
+        _module->getNamedGlobal(".flecha.error.SliceError");
     if (identity == nullptr) {
         identity = new llvm::GlobalVariable(
             *_module, llvm::Type::getInt8Ty(_context), true,
             llvm::GlobalValue::PrivateLinkage,
             llvm::ConstantInt::get(llvm::Type::getInt8Ty(_context), 0),
-            ".flecha.error.AllocationError");
+            ".flecha.error.SliceError");
     }
     const semantic::SemanticType errorType(
         semantic::SemanticTypeKind::ErrorValue);
-    auto* mappedError = llvm::cast<llvm::StructType>(MapType(errorType));
-    llvm::Value* error = llvm::PoisonValue::get(mappedError);
-    error = _builder.CreateInsertValue(error, identity, 0);
-    error = _builder.CreateInsertValue(
-        error, llvm::ConstantInt::get(mappedError->getElementType(1), 1), 1,
-        "json.slice.append.error");
-    llvm::Value* failed = _builder.CreateInsertValue(
-        llvm::Constant::getNullValue(MapType(expression.Type())), error, 1);
+    llvm::Value* full = llvm::PoisonValue::get(MapType(errorType));
+    full = _builder.CreateInsertValue(full, identity, 0);
+    full = _builder.CreateInsertValue(
+        full, llvm::ConstantInt::get(llvm::Type::getInt32Ty(_context), 1), 1,
+        "append.error");
     llvm::BasicBlock* failureEnd = _builder.GetInsertBlock();
     _builder.CreateBr(done);
 
     _builder.SetInsertPoint(done);
-    auto* result = _builder.CreatePHI(MapType(expression.Type()), 2,
-                                      "json.slice.append.result");
-    result->addIncoming(successful, successEnd);
-    result->addIncoming(failed, failureEnd);
+    auto* result = _builder.CreatePHI(MapType(errorType), 2, "append.result");
+    result->addIncoming(noError, successEnd);
+    result->addIncoming(full, failureEnd);
     return result;
 }
 
@@ -4626,7 +5941,8 @@ llvm::Value* LlvmCodeGenerator::EmitFree(llvm::Value* owner,
 }
 
 llvm::Value* LlvmCodeGenerator::EmitStorageAddress(
-    llvm::Value* owner, semantic::SemanticType ownerType, llvm::Value* index) {
+    llvm::Value* owner, semantic::SemanticType ownerType, llvm::Value* index,
+    source::SourceRange range) {
     const bool countedOwner =
         ownerType.Kind() == semantic::SemanticTypeKind::OwnedBuffer;
     llvm::Value* data =
@@ -4646,7 +5962,7 @@ llvm::Value* LlvmCodeGenerator::EmitStorageAddress(
             llvm::FunctionType::get(sizeType, {data->getType()}, false));
         count = _builder.CreateCall(getCount, {data}, "storage.capacity");
     }
-    EmitBoundsCheck(_builder.CreateICmpULT(index, count));
+    EmitBoundsCheck(_builder.CreateICmpULT(index, count), index, count, range);
     return _builder.CreateInBoundsGEP(MapType(*ownerType.Target()), data, index,
                                       "storage.slot");
 }
@@ -4671,8 +5987,8 @@ llvm::Value* LlvmCodeGenerator::EmitStorageCall(
     }
 
     const semantic::SemanticType element = *parameters[0].Target();
-    llvm::Value* destination =
-        EmitStorageAddress(arguments[0], parameters[0], arguments[1]);
+    llvm::Value* destination = EmitStorageAddress(
+        arguments[0], parameters[0], arguments[1], expression.Range());
     if (intrinsic == semantic::BuiltInFunction::StorageDestroy &&
         !RequiresTypedDestruction(element))
         return llvm::UndefValue::get(llvm::Type::getInt1Ty(_context));
@@ -4682,7 +5998,28 @@ llvm::Value* LlvmCodeGenerator::EmitStorageCall(
         if (RequiresTypedDestruction(element))
             _builder.CreateStore(llvm::Constant::getNullValue(MapType(element)),
                                  destination);
-        return value;
+        if (!RequiresTypedDestruction(element)) return value;
+
+        // Extraction transfers the live value out of raw storage. Keep that
+        // ownership in a normal cleanup slot until the surrounding expression
+        // either consumes it or reaches the end of its lexical scope. Without
+        // this slot, copying an extracted string into a local abandons the
+        // allocation that was cleared from the raw-storage source.
+        auto* owner =
+            CreateOwnedValueTemporary(element, "storage.extracted.owner");
+        EmitValueStorageCleanup(owner, element);
+        _builder.CreateStore(value, owner);
+        if (element.ContainsStructure())
+            _builder.CreateStore(llvm::ConstantInt::getTrue(_context),
+                                 LifetimeFlag(owner));
+        llvm::Value* extracted = _builder.CreateLoad(
+            MapType(element), owner, "storage.extracted.value");
+        if (element.Kind() == semantic::SemanticTypeKind::String)
+            _freshOwnedStrings.emplace(extracted,
+                                       llvm::cast<llvm::AllocaInst>(owner));
+        else if (!element.IsCopyable())
+            _freshOwnedValues.emplace(extracted, owner);
+        return extracted;
     }
     if (intrinsic == semantic::BuiltInFunction::StorageInitialize) {
         llvm::Value* value = arguments[2];
@@ -4690,8 +6027,8 @@ llvm::Value* LlvmCodeGenerator::EmitStorageCall(
         if (value == nullptr) return nullptr;
         _builder.CreateStore(value, destination);
     } else if (intrinsic == semantic::BuiltInFunction::StorageRelocate) {
-        llvm::Value* source =
-            EmitStorageAddress(arguments[2], parameters[2], arguments[3]);
+        llvm::Value* source = EmitStorageAddress(
+            arguments[2], parameters[2], arguments[3], expression.Range());
         llvm::Value* value =
             _builder.CreateLoad(MapType(element), source, "storage.moved");
         _builder.CreateStore(value, destination);
@@ -4722,8 +6059,14 @@ std::unique_ptr<llvm::Module> LlvmCodeGenerator::Generate(
     _boundFunctions.clear();
     _closureEnvironmentTypes.clear();
     _closureDestroyers.clear();
+    _structureDestroyers.clear();
+    _destroyingStructures.clear();
+    _interfaceTables.clear();
+    _interfaceUpcasts.clear();
+    _interfaceDispatchSlots.clear();
     _structureTypes.clear();
     _variables.clear();
+    _currentProgram = &program;
     _module = std::make_unique<llvm::Module>(moduleName, _context);
     if (!_targetTriple.empty()) {
 #if LLVM_VERSION_MAJOR >= 21
@@ -4733,11 +6076,21 @@ std::unique_ptr<llvm::Module> LlvmCodeGenerator::Generate(
 #endif
     }
     if (_dataLayout.has_value()) _module->setDataLayout(*_dataLayout);
-    if (!DeclareFunctions(program)) return nullptr;
+    if (!DeclareFunctions(program)) {
+        _currentProgram = nullptr;
+        return nullptr;
+    }
+    if (!DeclareInterfaceInfrastructure(program)) {
+        _currentProgram = nullptr;
+        return nullptr;
+    }
     for (const std::unique_ptr<lowering::BoundFunction>& function :
          program.Functions()) {
         if (function->IsExtern()) continue;
-        if (!EmitFunction(*function)) return nullptr;
+        if (!EmitFunction(*function)) {
+            _currentProgram = nullptr;
+            return nullptr;
+        }
     }
     const std::string verificationError = VerifyModule(*_module);
     if (!verificationError.empty()) {
@@ -4747,8 +6100,10 @@ std::unique_ptr<llvm::Module> LlvmCodeGenerator::Generate(
         output.flush();
         Fail("LLVM module verification failed: " + verificationError +
              "generated module:\n" + generatedModule);
+        _currentProgram = nullptr;
         return nullptr;
     }
+    _currentProgram = nullptr;
     return std::move(_module);
 }
 

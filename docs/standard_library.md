@@ -1,7 +1,7 @@
-# Flecha 0.3 standard library
+# Flecha standard library
 
-This is the public API index for the standard library shipped with Flecha
-0.3.0. Import names, declarations, and examples below are release contracts.
+This is the generated public API index for Flecha's standard library.
+Import names, declarations, and examples below are release contracts.
 The declaration appendix is generated directly from `std/src`; CI rejects a
 changed public surface until this checked-in reference and its module metadata
 are updated together.
@@ -31,17 +31,19 @@ The [library API rules](library_api_style.md) govern naming and compatibility.
 | `std::cryptography::hmac` | Streaming and one-shot HMAC-SHA-2 | Borrows key/message bytes, returns fixed-size tags, is deterministic and nonblocking, and reports invalid state or input length. | [guide](cryptography.md#hmac) | [example/test](../std/src/cryptography/hmac_test.fl) |
 | `std::cryptography::sha2` | Streaming and one-shot SHA-256/SHA-512 | Borrows input and returns fixed-size digests; deterministic, nonblocking, and independent of host byte order. | [guide](cryptography.md) | [example/test](../std/src/cryptography/sha2_test.fl) |
 | `std::encoding::base64` | Canonical padded Base64 encoding | Owning results allocate; decoding rejects malformed or noncanonical input; output is deterministic across platforms. | [guide](encoding.md#base64) | [example/test](../std/src/encoding/base64_test.fl) |
-| `std::encoding::binary` | Endian primitives, bounded readers/writers, and varints | Explicitly bounded and endian-stable; growable buffers may allocate; malformed/truncated input returns typed errors without overread. | [guide](encoding.md#binary) | [example/test](../std/src/encoding/binary_reader_test.fl) |
+| `std::encoding::base64url` | Strict padded and unpadded Base64url encoding | Owning results allocate; padded and unpadded spellings are explicit and strict; output is deterministic across platforms. | [guide](encoding.md#base64url) | [example/test](../std/src/encoding/base64url_test.fl) |
+| `std::encoding::binary` | Endian primitives, bounded readers/writers, and unsigned or ZigZag signed varints | Explicitly bounded and endian-stable; growable buffers may allocate; malformed/truncated input returns typed errors without overread. | [guide](encoding.md#binary) | [example/test](../std/src/encoding/binary_reader_test.fl) |
 | `std::encoding::hex` | Canonical hexadecimal encoding | Owning results allocate; decoding validates complete byte pairs; deterministic and nonblocking. | [guide](encoding.md#hexadecimal) | [example/test](../std/src/encoding/hex_test.fl) |
-| `std::fmt` | Typed formatting and console output facade | String formatting allocates and returns errors; console writes are blocking host I/O and preserve argument order. | [guide](formatting.md) | [example/test](../std/src/fmt_test.fl) |
+| `std::encoding::percent` | Strict RFC 3986 percent encoding | Treats input as bytes, allocates owning results, emits uppercase escapes, and validates complete escapes before allocation. | [guide](encoding.md#percent-encoding) | [example/test](../std/src/encoding/percent_test.fl) |
+| `std::fmt` | Typed formatting and console output facade | String formatting allocates and returns errors; console writes are blocking host I/O and preserve argument order. | [guide](formatting.md) | [example/test](../std/src/fmt/fmt_test.fl) |
 | `std::hashing::hashing` | Structural non-cryptographic hashing | Borrows values, performs no allocation or blocking, and is deterministic only for the documented toolchain representation; never use for cryptography. | [guide](hashing.md) | [example/test](../std/src/hashing/hashing_test.fl) |
-| `std::io::buffered` | Buffered reader and writer adapters | Owns internal buffers, may allocate, and inherits blocking and error behavior from the wrapped stream. | [guide](filesystem.md#buffered-streams) | [example/test](../std/src/io/buffered_test.fl) |
-| `std::io::errors` | Portable I/O error family | Normalizes host failures into stable variants while preserving platform-dependent operation availability. | [guide](filesystem.md) | [example/test](../std/src/io/file_test.fl) |
-| `std::io::file` | Files, directories, and temporary resources | Owns native handles, blocks on host I/O, requires explicit close where exposed, and reports portable I/O errors. | [guide](filesystem.md#file-streams) | [example/test](../std/src/io/temporary_file_test.fl) |
-| `std::io::filesystem` | Whole-file and filesystem operations | Reads allocate owning results; operations block and can vary with host permissions/filesystem semantics; errors are explicit. | [guide](filesystem.md) | [example/test](../std/src/io/filesystem_test.fl) |
-| `std::io::path` | Lexical POSIX and Windows path manipulation | Lexical operations do not touch the filesystem; owning results may allocate; flavor selection makes platform rules explicit. | [guide](path.md) | [example/test](../std/src/io/path_test.fl) |
-| `std::io::stdio` | Standard input, output, and error streams | Borrows written data, may allocate for line reads, blocks on host streams, and returns I/O or parse failures. | [guide](filesystem.md#standard-output-and-error) | [example/test](../std/src/io/stdio_test.fl) |
-| `std::io::stream` | Reader/writer callable contracts and stream copying | Copying uses caller-visible errors and may block according to its endpoints; callables do not own endpoint storage. | [guide](filesystem.md#file-streams) | [example/test](../std/src/io/stream_test.fl) |
+| `std::io::buffered` | Buffered reader and writer adapters | Owns internal buffers, may allocate, and inherits blocking and error behavior from the wrapped stream. | [guide](filesystem.md#buffered-streams) | [example/test](../std/src/io/buffered/buffered_test.fl) |
+| `std::io::errors` | Portable I/O error family | Normalizes host failures into stable variants while preserving platform-dependent operation availability. | [guide](filesystem.md) | [example/test](../std/src/io/file/file_test.fl) |
+| `std::io::file` | Files, directories, and temporary resources | Owns native handles, blocks on host I/O, requires explicit close where exposed, and reports portable I/O errors. | [guide](filesystem.md#file-streams) | [example/test](../std/src/io/file/temporary_file_test.fl) |
+| `std::io::filesystem` | Whole-file and filesystem operations | Reads allocate owning results; operations block and can vary with host permissions/filesystem semantics; errors are explicit. | [guide](filesystem.md) | [example/test](../std/src/io/filesystem/filesystem_test.fl) |
+| `std::io::path` | Lexical POSIX and Windows path manipulation | Lexical operations do not touch the filesystem; owning results may allocate; flavor selection makes platform rules explicit. | [guide](path.md) | [example/test](../std/src/io/path/path_test.fl) |
+| `std::io::stdio` | Standard input, output, and error streams | Borrows written data, may allocate for line reads, blocks on host streams, and returns I/O or parse failures. | [guide](filesystem.md#standard-output-and-error) | [example/test](../std/src/io/stdio/stdio_test.fl) |
+| `std::io::stream` | Readable/writable interfaces, adapters, bounded collection, and stream copying | Interface references borrow endpoint storage; adapters preserve borrow lifetimes; bounded collection owns valid partial results; operations may block according to their endpoints. | [guide](filesystem.md#file-streams) | [example/test](../std/src/io/stream/stream_test.fl) |
 | `std::math::bits` | Unsigned bit counting, rotation, reversal, and rounding | Pure, nonallocating, nonblocking, deterministic operations with checked overflow where a result may be unrepresentable. | [guide](math.md#bit-operations) | [example/test](../std/src/math/bits_test.fl) |
 | `std::math::errors` | Arithmetic error family | Stable overflow and invalid-arithmetic variants; no allocation, blocking, or platform state. | [guide](math.md#checked-arithmetic) | [example/test](../std/src/math/integer_test.fl) |
 | `std::math::float` | Floating-point classification | Pure and nonallocating; follows IEEE classification for supported target floats and is deterministic for the same bit pattern. | [guide](math.md#floating-point-classification) | [example/test](../std/src/math/float_test.fl) |
@@ -68,10 +70,11 @@ The [library API rules](library_api_style.md) govern naming and compatibility.
 | `std::tests::fixtures` | Temporary resources and seeded test data | Temporary fixtures own cleanup responsibility and perform blocking host I/O; seeded data is deterministic; failures are explicit. | [guide](testing.md#temporary-fixtures-and-deterministic-data) | [example/test](../std/src/tests/fixtures_test.fl) |
 | `std::tests::golden` | Golden text and byte assertions | Reads/writes files synchronously, makes update mode explicit, allocates diagnostics, and returns I/O or mismatch failures. | [guide](testing.md#golden-files) | [example/test](../std/src/tests/golden_test.fl) |
 | `std::tests::testing` | Unit-test state and failure accounting | Owns test name/state, records deterministic counts, may allocate diagnostics, and exposes failures without hidden process exit. | [guide](testing.md) | [example/test](../std/src/tests/asserts_test.fl) |
-| `std::text::ascii` | ASCII classification and case conversion | Pure byte-oriented operations with no allocation, errors, blocking, locale, or platform dependence. | [guide](text.md) | [example/test](../std/src/text/ascii_test.fl) |
+| `std::text::ascii` | ASCII classification, digit conversion, and case conversion | Pure byte-oriented operations do not allocate or block; invalid digit conversion reports ParseError.InvalidSyntax. | [guide](text.md) | [example/test](../std/src/text/ascii_test.fl) |
 | `std::text::errors` | Text parse, format, and UTF-8 errors | Stable typed failures for conversion and validation; declaring/propagating them does not allocate or block. | [guide](text.md) | [example/test](../std/src/text/utf8_test.fl) |
 | `std::text::strings` | String building, search, trim, transform, replace, parse, and format | Views borrow input; owning transformations allocate; byte/ASCII semantics are explicit; parsing and formatting return errors. | [guide](text.md) | [example/test](../std/src/text/strings_test.fl) |
-| `std::text::utf8` | UTF-8 validation, decoding, counting, and encoding | Borrows byte-oriented strings, does not allocate, is deterministic, and reports exact malformed/truncated input errors. | [guide](text.md) | [example/test](../std/src/text/utf8_test.fl) |
+| `std::text::utf8` | UTF-8 validation, boundary inspection, forward/reverse decoding, counting, and encoding | Borrows byte-oriented strings, does not allocate, is deterministic, and reports exact malformed/truncated input errors. | [guide](text.md) | [example/test](../std/src/text/utf8_test.fl) |
+| `std::time::civil` | Proleptic-Gregorian UTC values and strict RFC 3339 interchange | Civil conversion is deterministic and host-independent; parsing does not allocate, while canonical owning text reports allocation failure. | [guide](time.md#civil-utc-and-rfc-3339) | [example/test](../std/src/time/civil_test.fl) |
 | `std::time::clock` | Monotonic instants, wall timestamps, and sleep | Clock reads use host state; sleep blocks; elapsed monotonic durations are stable while wall time and precision are platform-dependent. | [guide](time.md) | [example/test](../std/src/time/clock_test.fl) |
 | `std::time::duration` | Normalized signed time durations | Value operations do not allocate or block; normalization and checked arithmetic are deterministic across targets. | [guide](time.md#duration) | [example/test](../std/src/time/duration_test.fl) |
 | `std::time::errors` | Clock, duration, and sleep errors | Stable overflow, range, and host-clock failures with no hidden fallback behavior. | [guide](time.md#errors) | [example/test](../std/src/time/clock_test.fl) |
@@ -193,7 +196,7 @@ export structure Stack<T> {
 usize Array<T>::len(&const self);
 usize Array<T>::capacity(&const self);
 error Array<T>::reserve(&self, usize capacity);
-error Array<T>::push(&self, T value);
+inline error Array<T>::push(&self, T value);
 (usize, bool) Array<T>::indexOf(&const self, T value);
 bool Array<T>::contains(&const self, T value);
 void Array<T>::reverse(&self);
@@ -352,7 +355,8 @@ void RawArray<T>::tear(&self) override;
 usize RawArray<T>::len(&const self);
 usize RawArray<T>::capacity(&const self);
 unsafe error RawArray<T>::reserve(&self, usize capacity);
-unsafe error RawArray<T>::push(&self, T value);
+inline unsafe error RawArray<T>::push(&self, T value);
+unsafe error RawArray<T>::append(&self, []const T source);
 unsafe (T, error) RawArray<T>::get(&const self, usize index);
 unsafe error RawArray<T>::set(&self, usize index, T value);
 unsafe (T, error) RawArray<T>::pop(&self);
@@ -453,10 +457,49 @@ export (own []u8, error) decode_byte_to_byte([]const u8 source);
 export (own []u8, error) decode_to_bytes(stringv source);
 ```
 
+<a id="std-encoding-base64url"></a>
+### `std::encoding::base64url`
+
+Strict padded and unpadded Base64url encoding.
+
+Sources: [`std/src/encoding/base64url.fl`](../std/src/encoding/base64url.fl)
+
+```flecha
+export error Base64UrlError {
+    // The required output length cannot be represented by usize.
+    Overflow,
+
+    // The source is not canonical RFC 4648 Base64url in the selected form.
+    InvalidEncoding,
+}
+
+// Returns the padded RFC 4648 Base64url length, or Base64UrlError.Overflow.
+export (usize, Base64UrlError) padded_encoded_length(usize byteCount);
+export (usize, Base64UrlError) unpadded_encoded_length(usize byteCount);
+export (usize, Base64UrlError) padded_decoded_length([]const u8 source);
+export (usize, Base64UrlError) unpadded_decoded_length([]const u8 source);
+export (string, error) encode_padded(stringv source);
+export (string, error) encode_padded_bytes([]const u8 source);
+export (own []u8, error) encode_padded_byte_to_byte([]const u8 source);
+export (own []u8, error) encode_padded_to_bytes(stringv source);
+export (string, error) encode_unpadded(stringv source);
+export (string, error) encode_unpadded_bytes([]const u8 source);
+export (own []u8, error) encode_unpadded_byte_to_byte([]const u8 source);
+export (own []u8, error) encode_unpadded_to_bytes(stringv source);
+export (string, error) decode_padded(stringv source);
+export (string, error) decode_padded_from_bytes([]const u8 source);
+export (own []u8, error) decode_padded_byte_to_byte([]const u8 source);
+export (own []u8, error) decode_padded_to_bytes(stringv source);
+export (string, error) decode_unpadded(stringv source);
+export (string, error) decode_unpadded_from_bytes([]const u8 source);
+export (own []u8, error) decode_unpadded_byte_to_byte([]const u8 source);
+export (own []u8, error) decode_unpadded_to_bytes(stringv source);
+```
+
 <a id="std-encoding-binary"></a>
 ### `std::encoding::binary`
 
-Endian primitives, bounded readers/writers, and varints.
+Endian primitives, bounded readers/writers, and unsigned or ZigZag signed varints.
 
 Sources: [`std/src/encoding/binary.fl`](../std/src/encoding/binary.fl), [`std/src/encoding/binary_buffer.fl`](../std/src/encoding/binary_buffer.fl), [`std/src/encoding/binary_reader.fl`](../std/src/encoding/binary_reader.fl), [`std/src/encoding/binary_varint.fl`](../std/src/encoding/binary_varint.fl), [`std/src/encoding/binary_writer.fl`](../std/src/encoding/binary_writer.fl)
 
@@ -482,6 +525,12 @@ export typeset fixed_unsigned_integer {
     u32,
     u64,
 };
+export typeset fixed_signed_integer {
+    i8,
+    i16,
+    i32,
+    i64,
+};
 export (T, BinaryError) read_little<T: fixed_unsigned_integer>([]const u8 source);
 export (T, BinaryError) read_big<T: fixed_unsigned_integer>([]const u8 source);
 export BinaryError write_little<T: fixed_unsigned_integer>([]u8 destination, T value);
@@ -489,11 +538,17 @@ export BinaryError write_big<T: fixed_unsigned_integer>([]u8 destination, T valu
 export error append_little<T: fixed_unsigned_integer>(&buffer::Buffer destination, T value);
 export error append_big<T: fixed_unsigned_integer>(&buffer::Buffer destination, T value);
 export error append_varint<T: fixed_unsigned_integer>(&buffer::Buffer destination, T value);
+export error append_signed_varint<T: fixed_signed_integer>(&buffer::Buffer destination, T value);
 export structure Reader {
 };
 export usize varint_length<T: fixed_unsigned_integer>(T value);
 export (usize, BinaryError) write_varint<T: fixed_unsigned_integer >([]u8 destination, T value);
 export (T, usize, BinaryError) read_varint<T: fixed_unsigned_integer >([]const u8 source);
+export u64 zigzag_encode<T: fixed_signed_integer>(T value);
+export (T, BinaryError) zigzag_decode<T: fixed_signed_integer>(u64 value);
+export usize signed_varint_length<T: fixed_signed_integer>(T value);
+export (usize, BinaryError) write_signed_varint<T: fixed_signed_integer >([]u8 destination, T value);
+export (T, usize, BinaryError) read_signed_varint<T: fixed_signed_integer >([]const u8 source);
 export structure Writer {
 };
 
@@ -556,12 +611,41 @@ export (own []u8, error) decode_byte_to_byte([]const u8 source);
 export (own []u8, error) decode_to_bytes(stringv source);
 ```
 
+<a id="std-encoding-percent"></a>
+### `std::encoding::percent`
+
+Strict RFC 3986 percent encoding.
+
+Sources: [`std/src/encoding/percent.fl`](../std/src/encoding/percent.fl)
+
+```flecha
+export error PercentError {
+    // The required output length cannot be represented by usize.
+    Overflow,
+
+    // A percent escape is truncated or contains a non-hexadecimal digit.
+    InvalidEncoding,
+}
+
+// Returns the canonical RFC 3986 encoded length, or PercentError.Overflow.
+export (usize, PercentError) encoded_length([]const u8 source);
+export (usize, PercentError) decoded_length([]const u8 source);
+export (string, error) encode(stringv source);
+export (string, error) encode_bytes([]const u8 source);
+export (own []u8, error) encode_byte_to_byte([]const u8 source);
+export (own []u8, error) encode_to_bytes(stringv source);
+export (string, error) decode(stringv source);
+export (string, error) decode_from_bytes([]const u8 source);
+export (own []u8, error) decode_byte_to_byte([]const u8 source);
+export (own []u8, error) decode_to_bytes(stringv source);
+```
+
 <a id="std-fmt"></a>
 ### `std::fmt`
 
 Typed formatting and console output facade.
 
-Sources: [`std/src/fmt.fl`](../std/src/fmt.fl)
+Sources: [`std/src/fmt/fmt.fl`](../std/src/fmt/fmt.fl)
 
 ```flecha
 export void print(values...);
@@ -591,23 +675,21 @@ export usize hash_string(stringv value);
 
 Buffered reader and writer adapters.
 
-Sources: [`std/src/io/buffered_reader.fl`](../std/src/io/buffered_reader.fl), [`std/src/io/buffered_writer.fl`](../std/src/io/buffered_writer.fl)
+Sources: [`std/src/io/buffered/reader.fl`](../std/src/io/buffered/reader.fl), [`std/src/io/buffered/writer.fl`](../std/src/io/buffered/writer.fl)
 
 ```flecha
-export structure BufferedReader {
+export structure BufferedReader << stream::Readable {
 };
-export structure BufferedWriter {
+export structure BufferedWriter << stream::Writable {
 };
 
 // Public methods
-BufferedReader BufferedReader::zero() override;
-(BufferedReader, error) BufferedReader::withCapacity(stream::Reader reader, usize capacity,) <-reader;
-(usize, error) BufferedReader::read(&self, []u8 destination);
-error BufferedReader::readExact(&self, []u8 destination);
-BufferedWriter BufferedWriter::zero() override;
-(BufferedWriter, error) BufferedWriter::withCapacity(stream::Writer writer, usize capacity,) <-writer;
-(usize, error) BufferedWriter::write(&self, []const u8 source);
-error BufferedWriter::writeAll(&self, []const u8 source);
+(BufferedReader, error) BufferedReader::withCapacity(&stream::Readable source, usize capacity,) <-source;
+(usize, error) BufferedReader::read(&self, []u8 destination) override;
+(buffer::Buffer, bool, error) BufferedReader::readUntil(&self, []const u8 delimiter, usize maximum,);
+(buffer::Buffer, bool, error) BufferedReader::readLine(&self, usize maximum,);
+(BufferedWriter, error) BufferedWriter::withCapacity(&stream::Writable sink, usize capacity,) <-sink;
+(usize, error) BufferedWriter::write(&self, []const u8 source) override;
 error BufferedWriter::flush(&self);
 ```
 
@@ -693,7 +775,7 @@ export error IoError {
 
 Files, directories, and temporary resources.
 
-Sources: [`std/src/io/directory.fl`](../std/src/io/directory.fl), [`std/src/io/file.fl`](../std/src/io/file.fl), [`std/src/io/temporary_directory.fl`](../std/src/io/temporary_directory.fl), [`std/src/io/temporary_file.fl`](../std/src/io/temporary_file.fl)
+Sources: [`std/src/io/file/directory.fl`](../std/src/io/file/directory.fl), [`std/src/io/file/file.fl`](../std/src/io/file/file.fl), [`std/src/io/file/temporary_directory.fl`](../std/src/io/file/temporary_directory.fl), [`std/src/io/file/temporary_file.fl`](../std/src/io/file/temporary_file.fl)
 
 ```flecha
 export enum EntryType: u8 {
@@ -749,7 +831,7 @@ export structure OpenOptions {
     // Creates a new file and fails if the path already exists.
     bool createNew;
 };
-export structure File {
+export structure File << stream::Readable, stream::Writable {
 };
 export structure TemporaryDirectory {
 };
@@ -776,12 +858,10 @@ File File::zero() override;
 File File::fromHandle(*void handle);
 (File, error) File::open(stringv path, OpenOptions opts);
 bool File::isOpen(&const self);
-(usize, error) File::read(&self, []u8 destination);
-stream::Reader File::reader(&self) <-self;
-error File::readExact(&self, []u8 destination);
-(usize, error) File::write(&self, []const u8 source);
-stream::Writer File::writer(&self) <-self;
-error File::writeAll(&self, []const u8 source);
+(usize, error) File::read(&self, []u8 destination) override;
+&stream::Readable File::reader(&self) <-self;
+(usize, error) File::write(&self, []const u8 source) override;
+&stream::Writable File::writer(&self) <-self;
 (usize, error) File::writeString(&self, stringv source);
 error File::writeAllString(&self, stringv source);
 (u64, error) File::seek(&self, i64 offset, SeekFrom origin);
@@ -805,7 +885,7 @@ error TemporaryFile::remove(&self);
 
 Whole-file and filesystem operations.
 
-Sources: [`std/src/io/filesystem.fl`](../std/src/io/filesystem.fl)
+Sources: [`std/src/io/filesystem/filesystem.fl`](../std/src/io/filesystem/filesystem.fl)
 
 ```flecha
 export structure Metadata {
@@ -834,7 +914,7 @@ export error remove_directory(stringv path, bool force);
 
 Lexical POSIX and Windows path manipulation.
 
-Sources: [`std/src/io/path.fl`](../std/src/io/path.fl)
+Sources: [`std/src/io/path/path.fl`](../std/src/io/path/path.fl)
 
 ```flecha
 export (string, error) join(stringv base, stringv child);
@@ -849,7 +929,7 @@ export stringv extension(stringv value) <-value;
 
 Standard input, output, and error streams.
 
-Sources: [`std/src/io/stdio.fl`](../std/src/io/stdio.fl)
+Sources: [`std/src/io/stdio/stdio.fl`](../std/src/io/stdio/stdio.fl)
 
 ```flecha
 export structure StandardOutput {};
@@ -879,28 +959,37 @@ stream::Writer StandardError::writer(&const self);
 <a id="std-io-stream"></a>
 ### `std::io::stream`
 
-Reader/writer callable contracts and stream copying.
+Readable/writable interfaces, adapters, bounded collection, and stream copying.
 
-Sources: [`std/src/io/reader.fl`](../std/src/io/reader.fl), [`std/src/io/stream.fl`](../std/src/io/stream.fl), [`std/src/io/writer.fl`](../std/src/io/writer.fl)
+Sources: [`std/src/io/stream/readable.fl`](../std/src/io/stream/readable.fl), [`std/src/io/stream/reader.fl`](../std/src/io/stream/reader.fl), [`std/src/io/stream/stream.fl`](../std/src/io/stream/stream.fl), [`std/src/io/stream/writable.fl`](../std/src/io/stream/writable.fl), [`std/src/io/stream/writer.fl`](../std/src/io/stream/writer.fl)
 
 ```flecha
-export func Read([]u8 destination) => (usize, error);
-export structure Reader {
+export interface Readable {
+    (usize, error) read(&self, []u8 destination) virtual;
+    error readExact(&self, []u8 destination) default;
 };
-export (usize, error) copy(&Reader reader, &Writer writer, []u8 buffer);
+export func Read([]u8 destination) => (usize, error);
+export structure Reader << Readable {
+};
+export (buffer::Buffer, error) read_all(&Readable reader, usize maximum);
+export (usize, error) copy(&Readable reader, &Writable writer, []u8 buffer);
+export interface Writable {
+    (usize, error) write(&self, []const u8 source) virtual;
+    error writeAll(&self, []const u8 source) default;
+};
 export func Write([]const u8 source) => (usize, error);
-export structure Writer {
+export structure Writer << Writable {
 };
 
 // Public methods
+error Readable::readExact(&self, []u8 destination);
 Reader Reader::init(Read operation) <- operation override;
 Reader Reader::zero() override;
-(usize, error) Reader::read(&self, []u8 destination);
-error Reader::readExact(&self, []u8 destination);
+(usize, error) Reader::read(&self, []u8 destination) override;
+error Writable::writeAll(&self, []const u8 source);
 Writer Writer::init(Write operation) <- operation override;
 Writer Writer::zero() override;
-(usize, error) Writer::write(&self, []const u8 source);
-error Writer::writeAll(&self, []const u8 source);
+(usize, error) Writer::write(&self, []const u8 source) override;
 ```
 
 <a id="std-math-bits"></a>
@@ -1193,7 +1282,7 @@ export enum Shutdown: u8 {
     Write,
     ReadWrite,
 }
-export structure Stream {
+export structure Stream << stream::Readable, stream::Writable {
 };
 export structure Listener {
 };
@@ -1206,12 +1295,10 @@ Stream Stream::fromHandle(*void handle);
 (Stream, error) Stream::connect(address::SocketAddress host);
 (Stream, error) Stream::connectWithTimeout(address::SocketAddress host, duration::Duration timeout);
 bool Stream::isOpen(&const self);
-(usize, error) Stream::read(&self, []u8 destination);
-stream::Reader Stream::reader(&self) <-self;
-error Stream::readExact(&self, []u8 destination);
-(usize, error) Stream::write(&self, []const u8 source);
-stream::Writer Stream::writer(&self) <-self;
-error Stream::writeAll(&self, []const u8 source);
+(usize, error) Stream::read(&self, []u8 destination) override;
+&stream::Readable Stream::reader(&self) <-self;
+(usize, error) Stream::write(&self, []const u8 source) override;
+&stream::Writable Stream::writer(&self) <-self;
 error Stream::setReadTimeout(&self, duration::Duration timeout);
 error Stream::clearReadTimeout(&self);
 error Stream::setWriteTimeout(&self, duration::Duration timeout);
@@ -1332,9 +1419,9 @@ export enum Termination: u8 {
 // Describes a completed child process
 export structure ExitStatus {
 };
-export structure PipeReader {
+export structure PipeReader << stream::Readable {
 };
-export structure PipeWriter {
+export structure PipeWriter << stream::Writable {
 };
 
 // Public methods
@@ -1371,18 +1458,16 @@ PipeReader PipeReader::zero() override;
 void PipeReader::tear(&self) override;
 PipeReader PipeReader::fromHandle(*void handle);
 bool PipeReader::isOpen(&const self);
-(usize, error) PipeReader::read(&self, []u8 destination);
+(usize, error) PipeReader::read(&self, []u8 destination) override;
 PipeReader PipeReader::take(&self);
-stream::Reader PipeReader::reader(&self) <-self;
-error PipeReader::readExact(&self, []u8 destination);
+&stream::Readable PipeReader::reader(&self) <-self;
 error PipeReader::close(&self);
 PipeWriter PipeWriter::zero() override;
 void PipeWriter::tear(&self) override;
 PipeWriter PipeWriter::fromHandle(*void handle);
 bool PipeWriter::isOpen(&const self);
-(usize, error) PipeWriter::write(&self, []const u8 source);
-stream::Writer PipeWriter::writer(&self) <-self;
-error PipeWriter::writeAll(&self, []const u8 source);
+(usize, error) PipeWriter::write(&self, []const u8 source) override;
+&stream::Writable PipeWriter::writer(&self) <-self;
 PipeWriter PipeWriter::take(&self);
 error PipeWriter::close(&self);
 ```
@@ -1612,7 +1697,7 @@ void UnitTest::log(&self, stringv message);
 <a id="std-text-ascii"></a>
 ### `std::text::ascii`
 
-ASCII classification and case conversion.
+ASCII classification, digit conversion, and case conversion.
 
 Sources: [`std/src/text/ascii.fl`](../std/src/text/ascii.fl)
 
@@ -1621,6 +1706,7 @@ export bool is_ascii(char value);
 export bool is_ascii_alphabetic(char value);
 export bool is_ascii_alphanumeric(char value);
 export bool is_ascii_digit(char value);
+export (u8, error) char_to_int(char value);
 export bool is_ascii_hex_digit(char value);
 export bool is_ascii_whitespace(char value);
 export bool is_ascii_control(char value);
@@ -1709,15 +1795,47 @@ void StringBuilder::clear(&self);
 <a id="std-text-utf8"></a>
 ### `std::text::utf8`
 
-UTF-8 validation, decoding, counting, and encoding.
+UTF-8 validation, boundary inspection, forward/reverse decoding, counting, and encoding.
 
 Sources: [`std/src/text/utf8.fl`](../std/src/text/utf8.fl)
 
 ```flecha
 export error validate(stringv value);
 export (u32, usize, error) decode(stringv value, usize offset);
+export bool is_boundary(stringv value, usize offset);
+export (u32, usize, error) decode_previous(stringv value, usize endOffset);
 export (usize, error) count_code_points(stringv value);
 export ([4]u8, usize, error) encode(u32 codePoint);
+```
+
+<a id="std-time-civil"></a>
+### `std::time::civil`
+
+Proleptic-Gregorian UTC values and strict RFC 3339 interchange.
+
+Sources: [`std/src/time/civil.fl`](../std/src/time/civil.fl)
+
+```flecha
+export structure CivilDate {
+};
+export structure UtcDateTime {
+};
+export (clock::Timestamp, error) parse_rfc3339(stringv value);
+export (string, error) format_rfc3339(clock::Timestamp value);
+
+// Public methods
+(CivilDate, error) CivilDate::fromParts(i32 year, u8 month, u8 day);
+i32 CivilDate::year(&const self);
+u8 CivilDate::month(&const self);
+u8 CivilDate::day(&const self);
+(UtcDateTime, error) UtcDateTime::fromParts(i32 year, u8 month, u8 day, u8 hour, u8 minute, u8 second, u32 nanosecond = 0,);
+(UtcDateTime, error) UtcDateTime::fromTimestamp(clock::Timestamp value);
+CivilDate UtcDateTime::date(&const self);
+u8 UtcDateTime::hour(&const self);
+u8 UtcDateTime::minute(&const self);
+u8 UtcDateTime::second(&const self);
+u32 UtcDateTime::nanosecond(&const self);
+(clock::Timestamp, error) UtcDateTime::toTimestamp(&const self);
 ```
 
 <a id="std-time-clock"></a>
@@ -1793,6 +1911,18 @@ Sources: [`std/src/time/errors.fl`](../std/src/time/errors.fl)
 
 ```flecha
 export error TimeError {
+    // A year, month, or day is outside the supported Gregorian calendar.
+    InvalidDate,
+
+    // An hour, minute, second, or leap-second input is invalid.
+    InvalidTime,
+
+    // Text is not a complete strict RFC 3339 date-time.
+    InvalidFormat,
+
+    // A numeric RFC 3339 offset is outside ±23:59.
+    InvalidOffset,
+
     // A seconds-plus-nanoseconds value is not normalized.
     InvalidNanoseconds,
 

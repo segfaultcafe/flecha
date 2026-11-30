@@ -181,3 +181,38 @@ error for every push and explicitly releases owned storage; Go's append fast
 path has simpler success-path semantics and leaves process-exit reclamation to
 the operating system. Optimizing this gap must not remove bounds checks or
 weaken allocation-failure behavior.
+
+## v0.4 reserved-array qualification
+
+The v0.4 collection change keeps the public fallible `push` contract but
+inlines a capacity-proven store and length commit into optimized callers. The
+allocation, overflow, and relocation path remains a cold call. `fromSlice` and
+`append` reserve once and initialize their aggregate range directly instead of
+calling public `push` for every element. `StandardLibraryTests.ReservedArrayCodegen`
+compiles the unchanged `collections` workload through LLVM O2 and rejects a
+reserved loop without the direct store, more than one cold push call, or a
+bulk append that calls public push.
+
+Local qualification used an AMD Ryzen 5 8600G x86-64 host running Linux
+7.1.8, LLVM 22.1.8, and GCC 16.2.1. Before and after executables were produced
+from the same compiler/runtime and workload IR, then measured in alternating
+order after five warmups with 51 samples. Times include process startup, as in
+the versioned campaign:
+
+| Workload | Before median | After median | Change | After P10–P90 |
+| --- | ---: | ---: | ---: | ---: |
+| `collections` | 12.365 ms | 8.512 ms | -31.2% | 7.631–10.970 ms |
+| `collections_growth` | 7.065 ms | 6.109 ms | -13.5% | 5.417–6.713 ms |
+| `rounds` scalar control | 14.155 ms | 14.220 ms | +0.5% | 13.747–14.740 ms |
+
+Eleven per-process RSS samples gave 35,116 KiB before and 35,120 KiB after at
+maximum, a 4 KiB difference. The linked benchmark shrank from 169,040 to
+169,000 bytes while its text section grew by 320 bytes because the reserved
+store is visible at call sites and the cold body is no longer cloned. On the
+same host, a second 51-sample alternating comparison measured the optimized Flecha
+`collections` median at 8.217 ms versus C at 4.679 ms and Rust at 5.993 ms.
+The scalar control measured Flecha at 14.380 ms, C at 13.777 ms, and Rust at
+13.775 ms. The remaining collections gap is therefore retained as evidence,
+not hidden by a changed workload contract; the targeted v0.4 change provides a
+large statistically separated improvement without a growth, RSS, binary-size,
+or scalar-performance regression.

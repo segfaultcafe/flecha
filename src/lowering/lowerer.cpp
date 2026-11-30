@@ -24,11 +24,14 @@ std::unique_ptr<BoundProgram> Lowerer::Lower(
         }
         const auto& function =
             static_cast<const core::FunctionDeclaration&>(*declaration);
-        if (!function.HasVariadicPack())
+        const auto* symbol = static_cast<const semantic::FunctionSymbol*>(
+            semanticModel.DeclaredSymbol(function));
+        if (symbol && !symbol->IsAsync() && !function.HasVariadicPack())
             functions.push_back(LowerFunction(function));
     }
     for (const auto& function : semanticModel.GeneratedFunctions())
-        functions.push_back(LowerFunction(*function));
+        if (!function->IsAsync() && !function->HasVariadicPack())
+            functions.push_back(LowerFunction(*function));
     for (const auto* function : semanticModel.AnonymousFunctions())
         functions.push_back(LowerFunction(*function));
     std::vector<BoundForeignSource> foreignSources;
@@ -40,9 +43,32 @@ std::unique_ptr<BoundProgram> Lowerer::Lower(
                                   source.source, source.range,
                                   source.bodyLine});
     }
+    InterfaceLoweringPlanner interfacePlanner(
+        {}, &semanticModel.InterfaceVariadicShapes(),
+        &semanticModel.VariadicTargets(),
+        &semanticModel.InterfaceVariadicShapeTargets());
+    std::vector<InterfaceTablePlan> interfaceTables =
+        interfacePlanner.BuildPlans(semanticModel);
+    std::vector<InterfaceTableLayout> interfaceLayouts;
+    interfaceLayouts.reserve(semanticModel.Interfaces().size());
+    for (const std::unique_ptr<semantic::InterfaceType>& interfaceType :
+         semanticModel.Interfaces())
+        interfaceLayouts.push_back(
+            interfacePlanner.BuildLayout(*interfaceType));
+    std::vector<std::pair<source::SourceRange, source::SourceRange>>
+        sourceOrigins;
+    for (const auto& plan : semanticModel.BehaviorPlans())
+        for (const auto& body : plan.bodies)
+            for (const auto& origin : body.provenance)
+                sourceOrigins.emplace_back(origin.expansion, origin.original);
     _semanticModel = nullptr;
-    return std::make_unique<BoundProgram>(std::move(functions),
-                                          std::move(foreignSources));
+    return std::make_unique<BoundProgram>(
+        std::move(functions), std::move(foreignSources),
+        std::move(interfaceTables), std::move(interfaceLayouts),
+        semanticModel.InterfaceVariadicShapes(),
+        semanticModel.VariadicTargets(),
+        semanticModel.InterfaceVariadicShapeTargets(),
+        std::move(sourceOrigins));
 }
 
 std::unique_ptr<BoundFunction> Lowerer::LowerFunction(
@@ -298,6 +324,12 @@ std::unique_ptr<BoundPlaceExpression> Lowerer::LowerPlace(
 std::unique_ptr<BoundExpression> Lowerer::LowerExpression(
     const core::Expression& expression, semantic::SemanticType expected) {
     const semantic::SemanticType type = _semanticModel->TypeOf(expression);
+    if (!expected.IsError() && type != expected &&
+        semantic::CanImplicitlyConvertInterfaceReference(type, expected)) {
+        return std::make_unique<BoundCastExpression>(
+            expression.Range(), expected,
+            LowerExpression(expression, semantic::SemanticType::Error()));
+    }
     if (_semanticModel->TransferOf(expression) == semantic::TransferKind::Move)
         return std::make_unique<BoundMoveExpression>(expression.Range(),
                                                      LowerPlace(expression));
@@ -313,6 +345,20 @@ std::unique_ptr<BoundExpression> Lowerer::LowerExpression(
                                                        std::move(value));
     }
     switch (expression.Kind()) {
+        case core::AstNodeKind::TryExpression: {
+            const auto& attempt =
+                static_cast<const core::TryExpression&>(expression);
+            const semantic::VariableSymbol* peekVariable = nullptr;
+            if (attempt.PeekBinding() != nullptr)
+                peekVariable = static_cast<const semantic::VariableSymbol*>(
+                    _semanticModel->DeclaredSymbol(*attempt.PeekBinding()));
+            return std::make_unique<BoundTryExpression>(
+                expression.Range(), type, LowerExpression(attempt.Operand()),
+                peekVariable,
+                attempt.PeekBody() == nullptr
+                    ? nullptr
+                    : LowerBlock(*attempt.PeekBody()));
+        }
         case core::AstNodeKind::AnonymousFunctionExpression: {
             const auto& anonymous =
                 static_cast<const core::AnonymousFunctionExpression&>(
@@ -520,6 +566,23 @@ std::unique_ptr<BoundExpression> Lowerer::LowerExpression(
         case core::AstNodeKind::CastExpression: {
             const core::CastExpression& cast =
                 static_cast<const core::CastExpression&>(expression);
+            const semantic::SemanticType source =
+                _semanticModel->TypeOf(cast.Value());
+            if (type.Kind() == semantic::SemanticTypeKind::Reference &&
+                type.Target()->Kind() ==
+                    semantic::SemanticTypeKind::Interface &&
+                (source.Kind() == semantic::SemanticTypeKind::Structure ||
+                 source.Kind() == semantic::SemanticTypeKind::Enum)) {
+                semantic::SemanticType borrowed =
+                    type.Target()->IsConst() ? source.WithConst() : source;
+                return std::make_unique<BoundCastExpression>(
+                    expression.Range(), type,
+                    std::make_unique<BoundAddressExpression>(
+                        cast.Value().Range(),
+                        semantic::SemanticType(
+                            semantic::SemanticTypeKind::Reference, borrowed),
+                        LowerPlace(cast.Value())));
+            }
             return std::make_unique<BoundCastExpression>(
                 expression.Range(), type, LowerExpression(cast.Value()));
         }
@@ -566,6 +629,8 @@ std::unique_ptr<BoundExpression> Lowerer::LowerExpression(
                      (other.IsNumeric() || other.IsErrorValue() ||
                       other.ContainsStructure() ||
                       kind == semantic::SemanticTypeKind::Enum ||
+                      (kind == semantic::SemanticTypeKind::Function &&
+                       other.Signature().isOnce) ||
                       kind == semantic::SemanticTypeKind::Bool ||
                       kind == semantic::SemanticTypeKind::Char)) ||
                     kind == semantic::SemanticTypeKind::Pointer ||
@@ -660,7 +725,117 @@ std::unique_ptr<BoundExpression> Lowerer::LowerExpression(
                         expression.Range(), type, std::move(cursor));
                 return cursor;
             }
+            const semantic::SemanticType receiverType =
+                _semanticModel->TypeOf(member.Receiver());
+            const bool owningSliceReference =
+                receiverType.Kind() == semantic::SemanticTypeKind::Reference &&
+                receiverType.Target()->Kind() ==
+                    semantic::SemanticTypeKind::OwnedSlice;
+            if ((receiverType.Kind() ==
+                     semantic::SemanticTypeKind::OwnedSlice ||
+                 owningSliceReference) &&
+                (member.Member() == "append" || member.Member() == "clear" ||
+                 member.Member() == "capacity")) {
+                OwnedSliceOperation operation = OwnedSliceOperation::Capacity;
+                if (member.Member() == "clear")
+                    operation = OwnedSliceOperation::Clear;
+                else if (member.Member() == "append")
+                    operation = OwnedSliceOperation::Append;
+                const bool mutates = operation != OwnedSliceOperation::Capacity;
+                const semantic::SemanticType owningSliceType =
+                    owningSliceReference ? *receiverType.Target()
+                                         : receiverType;
+                std::unique_ptr<BoundExpression> receiver;
+                if (owningSliceReference)
+                    receiver = std::make_unique<BoundDereferenceExpression>(
+                        member.Receiver().Range(),
+                        LowerExpression(member.Receiver()));
+                else if (mutates)
+                    receiver = LowerPlace(member.Receiver());
+                else
+                    receiver = LowerExpression(member.Receiver());
+                std::unique_ptr<BoundExpression> value;
+                const bool conditional =
+                    _semanticModel->ConditionallyTransfersAppend(member);
+                if (!member.Arguments().empty())
+                    value = conditional
+                                ? std::unique_ptr<BoundExpression>(
+                                      LowerPlace(*member.Arguments().front()))
+                                : LowerExpression(*member.Arguments().front(),
+                                                  *owningSliceType.Target());
+                return std::make_unique<BoundOwnedSliceOperationExpression>(
+                    expression.Range(), type, operation, std::move(receiver),
+                    std::move(value), conditional);
+            }
             if (const auto* method = _semanticModel->MethodFor(member)) {
+                if (_semanticModel->IsQualifiedInterfaceProviderCall(member)) {
+                    std::vector<std::unique_ptr<BoundExpression>> arguments;
+                    const auto sourceArguments =
+                        _semanticModel->ArgumentsFor(member);
+                    arguments.reserve(sourceArguments.size());
+                    for (std::size_t index = 0; index < sourceArguments.size();
+                         ++index)
+                        arguments.push_back(
+                            LowerExpression(*sourceArguments[index],
+                                            method->ParameterTypes()[index]));
+                    return std::make_unique<BoundCallExpression>(
+                        expression.Range(), *method, std::move(arguments));
+                }
+                if (const auto* contract =
+                        _semanticModel->InterfaceMethodFor(member)) {
+                    std::vector<std::unique_ptr<BoundExpression>> arguments;
+                    const auto sourceArguments =
+                        _semanticModel->ArgumentsFor(member);
+                    arguments.reserve(sourceArguments.size());
+                    for (std::size_t index = 0; index < sourceArguments.size();
+                         ++index) {
+                        const std::size_t parameter = index + 1;
+                        arguments.push_back(LowerExpression(
+                            *sourceArguments[index],
+                            parameter < method->ParameterTypes().size()
+                                ? method->ParameterTypes()[parameter]
+                                : _semanticModel->TypeOf(
+                                      *sourceArguments[index])));
+                    }
+                    const semantic::VariadicShape* shape =
+                        _semanticModel->InterfaceVariadicShapeFor(member);
+                    const semantic::SemanticType receiverType =
+                        _semanticModel->TypeOf(member.Receiver());
+                    std::unique_ptr<BoundExpression> receiver;
+                    if (receiverType.Kind() ==
+                            semantic::SemanticTypeKind::Structure ||
+                        receiverType.Kind() ==
+                            semantic::SemanticTypeKind::Enum) {
+                        const semantic::SemanticType interfaceReference =
+                            method->ParameterTypes().front();
+                        semantic::SemanticType borrowed = receiverType;
+                        if (interfaceReference.Target()->IsConst())
+                            borrowed = borrowed.WithConst();
+                        receiver = std::make_unique<BoundCastExpression>(
+                            member.Receiver().Range(), interfaceReference,
+                            std::make_unique<BoundAddressExpression>(
+                                member.Receiver().Range(),
+                                semantic::SemanticType(
+                                    semantic::SemanticTypeKind::Reference,
+                                    borrowed),
+                                LowerPlace(member.Receiver())));
+                    } else if (receiverType.Kind() ==
+                                   semantic::SemanticTypeKind::Reference &&
+                               receiverType.Target()->Kind() !=
+                                   semantic::SemanticTypeKind::Interface) {
+                        receiver =
+                            LowerExpression(member.Receiver(),
+                                            method->ParameterTypes().front());
+                    } else {
+                        receiver = LowerExpression(member.Receiver());
+                    }
+                    return std::make_unique<BoundInterfaceCallExpression>(
+                        expression.Range(), *contract, std::move(receiver),
+                        std::move(arguments),
+                        shape == nullptr
+                            ? std::optional<semantic::VariadicShape>{}
+                            : std::optional<semantic::VariadicShape>{*shape});
+                }
                 std::vector<std::unique_ptr<BoundExpression>> arguments;
                 if (method->HasReceiver()) {
                     const semantic::SemanticType parameter =

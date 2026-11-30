@@ -268,7 +268,15 @@ pointers.
 `once func` is a distinct callable kind whose invocation consumes the callable
 value. A second invocation is diagnosed as a moved-value use. A compatible
 reusable callable may move into a once slot, but a once callable cannot become
-reusable. Both kinds use the same compiler ABI.
+reusable. Both kinds use the same compiler ABI. The literal `none` may be
+assigned to a `once func`, producing an empty single-use callable. Empty and
+nonempty once callables compare with `none` using `==` and `!=`; callable
+values are not otherwise equality-comparable. Invoking an empty once callable
+terminates through the structured crash reporter at the call site, before any
+arguments are evaluated. Assigning another compatible callable reinitializes
+the slot normally. Because the empty value is trivially zeroable, a typed
+`once func` declaration may also omit its initializer, and zeroable aggregates
+may contain once-callable fields. Reusable `func` values do not accept `none`.
 
 Captureless anonymous functions use the same signature shape. The empty square
 brackets may be written explicitly or omitted:
@@ -540,6 +548,7 @@ Tentative zero values are:
 | `bool` | `false` |
 | `char` | the null character, `'\0'` |
 | Pointer | `null` |
+| `once func` | an empty single-use callable |
 | Error type | its designated no-error value |
 | Enum with a default variant | its designated default variant |
 | Plain structure | recursively defaulted fields |
@@ -665,6 +674,10 @@ The initial equality rule is:
 2. If exactly one operand has type `none`, convert it to the other operand's zero value and compare.
 3. Otherwise, report a type error.
 
+Callable values are an exception to the general same-type rule: two callable
+values are not equality-comparable. Only a `once func` value and the literal
+`none` support value equality, which tests whether the callable is empty.
+
 Structure value equality is field-by-field for comparable fields. Operands are
 evaluated once without copying or consuming their source values. A structure
 compared strictly with `none` is unequal without invoking default construction.
@@ -779,6 +792,25 @@ different static error types, and error versus literal `none`, are unequal.
 Error values support ordinary const, aggregate, and borrowing rules. They are
 not eligible for initializer omission; spell `= none` to initialize success.
 They are allocation-free and copyable, with no payloads or automatic propagation.
+Explicit `try call()` propagates an error-only result or the final error field of
+a tuple. Success yields the preceding field(s), or no value for an error-only
+call. Failure returns that error with `none` defaults for other result fields
+and normal scope cleanup. The enclosing result must end in a compatible error
+type and its other fields must support those defaults. An optional `peek` block
+runs only on failure before that return:
+
+```flecha
+try operation() peek { log_failure(); };
+try operation() peek err { log(err); };
+try operation() peek err as error { err = translate(err); };
+```
+
+The binding is local to the block, inferred as the operand's error type unless
+`as` supplies a compatible error type, and its final value is propagated.
+`peek` can access enclosing lexical bindings, and `return` exits the enclosing
+function normally. It cannot propagate another `try` or `.await?`, or use
+loop/jump control to leave the block. `try` does not recover from crashable `!`
+calls. Async `.await?` separately forwards execution failure.
 See [error_values.md](docs/error_values.md) for implemented behavior and the
 compiler-private representation. The allocator example above still depends on
 future allocation APIs.
@@ -886,8 +918,9 @@ Pointer values can be copied in safe code. Raw pointers carry no checked lifetim
 or non-null guarantee. A pointer may add const to its immediate target, but
 cannot remove const or change qualifiers deeper inside a nested target type.
 
-Checked `&T` and `&const T` references to initialized scalar and raw-pointer
-storage are implemented. `&value`, `*ref`, and `*ref = value` are safe operations.
+Checked `&T` and `&const T` references to initialized scalar, structure,
+fixed-array, owning-slice, and raw-pointer storage are implemented. `&value`,
+`*ref`, and `*ref = value` are safe operations.
 Reference assignment rebinds; mutable handle assignment moves, shared handle
 assignment copies, and reference arguments reborrow for the call. Mutable
 borrows exclude conflicting access; shared borrows exclude mutation. The
@@ -922,10 +955,12 @@ const [2]u8 fixed = [1, 2];
 element := &values[1];
 ```
 
-`[N]T` requires a nonnegative integer literal length. List initializers must match
-it; repeat initializers evaluate their element once. Arrays copy on assignment,
-argument passing, and return. Supported elements are scalars, raw pointers, and
-nested arrays. Reference handles and string/view elements remain unsupported.
+`[N]T` requires a nonnegative integer literal or a named integer module
+constant length. Repeat initializers accept the same length forms and evaluate
+their element once. List initializers must match the resolved length. Arrays
+copy on assignment, argument passing, and return. Supported elements are
+scalars, raw pointers, and nested arrays. Reference handles and string/view
+elements remain unsupported.
 
 `.len()` returns `usize`. Indices must be `usize`; integer literals are contextual.
 Statically known invalid indices are rejected and other indices have runtime
@@ -1013,6 +1048,10 @@ The preferred compiler-managed form is `new<own []T>(count)`, returning a
 move-only `own []T` value with safe checked access and automatic destruction.
 Owning slices may be stored in structures; `own []T` may be weakened by move to
 `own []const T`.
+An owner descriptor may be borrowed without transfer as `&own []T`; its
+`append`, `clear`, and `capacity` operations use `->`. The shared
+`&const own []T` form permits `capacity` but not mutation. Ordinary `[]T`
+slices remain non-resizable.
 On failure, new returns null and `AllocationError.OutOfMemory` without evaluating
 the initializer. Free runs typed teardown and accepts null. See
 [raw allocation](docs/raw_allocation.md) for the unsafe contract and current limits.
@@ -1024,8 +1063,10 @@ external pointer validity still requires a caller contract.
 Raw-pointer contracts use `lend *T` parameters, consuming `own *T` parameters,
 `own *T` returns (including tuple elements), and `own *T` structure fields.
 `own []T` is instead a first-class managed owner, not a raw-pointer contract.
-References and borrowed slices never take `own` or `lend`. Ownership remains
-separate from const and nullability. See
+An `&own []T` type is a checked reference to that managed owner; `own` does not
+become a reference contract and ownership is not transferred. Ordinary
+borrowed slices never take `own` or `lend`. Ownership remains separate from
+const and nullability. See
 [ownership contracts](docs/ownership_contracts.md) for raw-pointer transfer,
 teardown, and initial implementation restrictions.
 
@@ -1129,6 +1170,20 @@ blocks use `@imports :: root::path::module :: lib::library::module as alias;`,
 with a multiline form preferred. `root` and `lib` are reserved in import
 paths.
 
+Flecha 0.4 proposes namespace attachment immediately after the module header:
+
+```flecha
+module stream;
+under namespace root::io;
+```
+
+The source unit may live in a physical submodule folder while contributing to
+the named module in a strict ancestor namespace. The attachment namespace
+becomes the effective namespace for canonical module identity, multifile
+assembly, imports, quiver visibility, and logical test pairing. The accepted
+contract is a v0.4 release blocker and is specified in
+[IFG 2026-0001](docs/IFG/IFG_2026_0001.txt); it is not yet implemented.
+
 `private module name;` remains accepted with a deprecation warning and
 restricts importing the complete logical module to its quiver. All contributing
 source units must agree on private status. `export` always has global
@@ -1142,15 +1197,17 @@ This includes module constants declared as `const T name = expression;`.
 Wildcard imports do not bypass these boundaries. Exported and quiver
 structures and enums bundle non-private member functions; member functions do
 not take declaration-visibility modifiers, and private members remain limited
-to methods of the exact owning type. Exported APIs may expose only exported
-nominal types. Quiver APIs may also expose quiver types from the same quiver,
+to methods of the exact owning type and the type's paired logical test module.
+Exported APIs may expose only exported nominal types. Quiver APIs may also
+expose quiver types from the same quiver,
 but never module-private types.
 
 Directory imports use `root::path::*` for immediate declared logical modules or
-`root::path::{first, second}` for selected declared module names. Distinct
-same-named imports overlap under one local namespace, with collisions diagnosed
-at the member use site; explicit aliases provide isolation. Repeated imports of
-the same canonical logical module are deduplicated. See
+`root::path::{first as local_first, second}` for selected declared module names.
+Each selected module may have its own alias. Distinct same-named imports overlap
+under one local namespace, with collisions diagnosed at the member use site;
+explicit aliases provide isolation. Repeated imports of the same canonical
+logical module are deduplicated. See
 [modules](docs/modules.md), [logical module composition](docs/module_composition.md),
 and the [0.2.1 module correction](docs/release_0_2_1.md).
 
@@ -1237,6 +1294,18 @@ See [generics](docs/generics.md) for the implemented rules and limits.
 
 Generic parameters may use closed compile-time type-set constraints, as in
 `T identity<T: numeric>(T value)`. Built-in numeric sets and custom
+In generic specialization and behavior expansion, a direct branch condition
+`T.isof<own []Element>` matches an owning slice and binds a fresh unqualified
+`Element` name to its exact element type in that branch body only. Existing
+type names and parameters are compared without rebinding. Nonselected type
+branches are removed before semantic analysis; no runtime type test is emitted.
+The binding does not extend to alternatives, `also`, or following statements.
+Compound Boolean binding conditions are not supported.
+
+Behavior field iteration supports `proceed` (next expanded field) and `break`
+(after the whole field pack). Transfers inside nested runtime loops target
+those loops instead. `jumpto` remains invalid inside field iteration.
+
 `typeset name { members, };` declarations are supported. `T.isof<name>` folds
 to a boolean during specialization. Type sets have ordinary module visibility
 and no runtime representation. See [type sets](docs/type_sets.md).
@@ -1256,7 +1325,6 @@ The following decisions are intentionally not finalized:
 - compile-time execution and metaprogramming;
 - tuple layout and ABI rules;
 - optional values distinct from primitive zero;
-- error propagation syntax;
 - generator and coroutine syntax using the reserved `yield` keyword;
 - concurrency and memory-model rules;
 - cross-compilation targets and stable aggregate calling conventions;

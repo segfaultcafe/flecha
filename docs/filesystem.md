@@ -1,6 +1,6 @@
 # Filesystem
 
-The exact v0.3 I/O declarations and focused tests are indexed in the
+The current I/O declarations and focused tests are indexed in the
 [standard-library reference](standard_library.md#std-io-file).
 
 Import the standard I/O modules with `lib::std::io::filesystem` and
@@ -163,6 +163,29 @@ moved, or closed while that borrow remains live. An adapter neither owns nor
 closes the file, and a writer does not flush automatically; callers retain
 responsibility for flushing and closing after the adapter's final use.
 
+### Bounded whole-stream reads
+
+`stream::read_all(reader, maximum)` collects an arbitrary `Readable` into an
+owning `bytes::buffer::Buffer`. The explicit maximum is required; there is no
+unbounded overload. The operation may block according to its reader and treats
+a successful zero-byte read as end of input. It reads in bounded stack-backed
+chunks and allocates only as collected bytes require more capacity.
+
+Success returns every byte before end of input. When a read reports bytes and
+an error together, those bytes are appended before the same error is returned.
+An allocation failure or unrepresentable growth reports
+`AllocationError.OutOfMemory` and returns the valid prefix stored before the
+failed growth. When the buffer reaches `maximum`, one additional byte is read
+to distinguish an exact-length stream from a larger one. Observing that byte
+reports `IoError.TooLarge`; the returned buffer still contains exactly the
+bounded prefix, while the probe byte has been consumed from the reader. A
+reader that reports more bytes than the supplied destination reports
+`IoError.ReadFailed` without treating the impossible count as initialized data.
+
+The returned `Buffer` owns its allocation on success and failure. Destruction
+releases that allocation exactly once. The operation does not interpret text,
+close the reader, expose uninitialized capacity, or make platform host calls.
+
 ### Temporary files
 
 Temporary files are part of `lib::std::io::file`; there is no separate `temp`
@@ -296,6 +319,29 @@ deferred until the call that consumes the final buffered byte. `readExact`
 repeats this operation and reports `IoError.UnexpectedEof` when input ends
 before the destination is full. Zero-length reads succeed without touching the
 underlying reader.
+
+`BufferedReader::readUntil(delimiter, maximum)` collects a bounded record into
+an owning `Buffer`. The delimiter is a nonempty byte sequence, may cross any
+number of internal refills, and is included in a terminated result. The
+returned boolean reports whether the complete delimiter was found. A clean EOF
+is an empty unterminated result, while a nonempty unterminated result is the
+final record. An empty delimiter reports `IoError.InvalidOptions`.
+
+The maximum counts every returned byte, including an included delimiter. At
+the exact maximum the reader refills if necessary to distinguish EOF from a
+larger record; an available next byte reports `IoError.TooLarge` without
+consuming that byte. Allocation and limit failures return the valid bounded
+prefix and preserve the first byte that could not be appended. Source bytes
+returned with an error are appended first, and the same error accompanies the
+valid partial record once its final buffered byte is consumed. A source count
+larger than the destination reports `IoError.ReadFailed`.
+
+`BufferedReader::readLine(maximum)` follows the same rules with a single LF
+delimiter. Its returned line excludes LF and removes one CR immediately before
+that LF. A CR elsewhere is data. The maximum still counts the consumed line
+ending before removal, so bounds remain identical to `readUntil`. These rules
+are byte-oriented, independent of host newline conventions, and do not perform
+UTF-8 validation.
 
 `BufferedWriter::write` buffers small inputs. When pending data prevents a new
 input from fitting, it is drained before any byte from the new input is

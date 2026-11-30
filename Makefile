@@ -7,6 +7,11 @@ PERFORMANCE_BUILD_DIR ?= build-performance
 PERFORMANCE_OUTPUT_DIR ?= build/performance
 GTEST_SOURCE_DIR ?=
 NPM ?= npm
+PYTHON ?= python3
+TEST_JOBS ?= 4
+TEST_BASE ?= master
+TEST_ARGS ?=
+STDLIB_TEST ?=
 VSCODE_DIR ?= editors/vscode
 VSCODE_VERIFY_DIR ?= .cache/vsix-contents
 DOCKER ?= docker
@@ -18,7 +23,9 @@ HOST_NVIM_CONFIG ?= $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME)/nvim,$(HOME)/.con
 
 .DEFAULT_GOAL := build
 
-.PHONY: help configure build configure-tests build-tests test test-stress \
+.PHONY: help configure build configure-tests build-tests test test-changed test-full test-plan test-runner-self-test \
+	test-distribution \
+	test-stdlib test-stdlib-one test-stdlib-runtime test-stress \
 	test-stress-campaign test-hardening test-hardening-campaign \
 	test-semantic llvm-poc native-poc native-if-also native-functions \
 	native-callables native-while native-loop-control native-casts native-string-view \
@@ -29,13 +36,21 @@ HOST_NVIM_CONFIG ?= $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME)/nvim,$(HOME)/.con
 help:
 	@echo "Flecha build targets:"
 	@echo "  make build          Configure and build Flecha"
-	@echo "  make test           Configure, build, and run all tests"
+	@echo "  make test           Build and validate all tests, reusing eligible successes"
+	@echo "  make test-changed   Build and validate tests affected by changes from TEST_BASE"
+	@echo "  make test-full      Build and execute every test without result caching (CI gate)"
+	@echo "  make test-plan      Explain changed-test selection without executing tests"
+	@echo "  make test-runner-self-test Validate selection, cache invalidation, and runner"
+	@echo "  make test-distribution Validate release-channel metadata generation"
+	@echo "  make test-stdlib    Run Flecha-authored stdlib tests and verify the API reference"
+	@echo "  make test-stdlib-one Run one stdlib test source selected by STDLIB_TEST"
+	@echo "  make test-stdlib-runtime Run native/runtime stdlib fixtures through CTest"
 	@echo "  make test-stress    Run the fast deterministic compiler corpus"
 	@echo "  make test-stress-campaign Run release-qualification compiler stress"
 	@echo "  make test-hardening Run fast property and stateful hardening"
 	@echo "  make test-hardening-campaign Run the large property and soak campaign"
 	@echo "  make test-semantic  Run only semantic and scope tests"
-	@echo "  make test-neovim    Test Neovim filetype and syntax support"
+	@echo "  make test-neovim    Test Neovim LSP, filetype, and syntax support"
 	@echo "  make package-vscode Build and verify the installable VSIX"
 	@echo "  make test-sanitizers Run unit tests with ASan and UBSan"
 	@echo "  make performance-self-test Validate performance scoring and baselines"
@@ -61,6 +76,8 @@ help:
 	@echo "           DOCKER, SANDBOX_IMAGE, SANDBOX_CONTAINER, SANDBOX_DOCKERFILE"
 	@echo "           SANDBOX_BUILD_VERSION, HOST_NVIM_CONFIG"
 	@echo "           PERFORMANCE_BUILD_DIR, PERFORMANCE_OUTPUT_DIR"
+	@echo "           TEST_JOBS (default 4), TEST_BASE (default master), TEST_ARGS, PYTHON"
+	@echo "           STDLIB_TEST (source path for test-stdlib-one)"
 
 performance-self-test:
 	python3 tools/performance.py self-test
@@ -131,8 +148,50 @@ configure-tests:
 build-tests: configure-tests
 	$(CMAKE) --build $(TEST_BUILD_DIR) --parallel
 
-test: build-tests
-	$(CMAKE) --build $(TEST_BUILD_DIR) --target test
+test:
+	$(PYTHON) tools/test_runner.py --build-dir "$(TEST_BUILD_DIR)" \
+		--cmake "$(CMAKE)" --configure --generator "$(CMAKE_GENERATOR)" \
+		--jobs $(TEST_JOBS) --full $(TEST_ARGS)
+
+test-changed:
+	$(PYTHON) tools/test_runner.py --build-dir "$(TEST_BUILD_DIR)" \
+		--cmake "$(CMAKE)" --configure --generator "$(CMAKE_GENERATOR)" \
+		--jobs $(TEST_JOBS) --base "$(TEST_BASE)" $(TEST_ARGS)
+
+test-full:
+	$(PYTHON) tools/test_runner.py --build-dir "$(TEST_BUILD_DIR)" \
+		--cmake "$(CMAKE)" --configure --generator "$(CMAKE_GENERATOR)" \
+		--jobs $(TEST_JOBS) --full --no-cache $(TEST_ARGS)
+
+test-plan:
+	$(PYTHON) tools/test_runner.py --build-dir "$(TEST_BUILD_DIR)" \
+		--cmake "$(CMAKE)" --base "$(TEST_BASE)" --list $(TEST_ARGS)
+
+test-runner-self-test:
+	$(PYTHON) -m unittest discover -s tools -p 'test_test_*.py'
+
+test-distribution:
+	$(PYTHON) -m unittest discover -s tools -p 'test_distribution_*.py'
+	bash -n packaging/install.sh
+
+test-stdlib: build-tests
+	ctest --test-dir $(TEST_BUILD_DIR) --output-on-failure \
+		-R '^StandardLibraryTests\.FlechaModules$$'
+	$(PYTHON) tools/generate_std_api_reference.py --check
+
+test-stdlib-one: build-tests
+	@test -n "$(STDLIB_TEST)" || { \
+		echo "Set STDLIB_TEST to a stdlib test source, for example:"; \
+		echo "  make test-stdlib-one STDLIB_TEST=std/src/encoding/base64_test.fl"; \
+		exit 2; \
+	}
+	$(TEST_BUILD_DIR)/flecha test "$(STDLIB_TEST)" \
+		--root std/src --lib std=std/src --verbose
+
+test-stdlib-runtime: build-tests
+	ctest --test-dir $(TEST_BUILD_DIR) --parallel $(TEST_JOBS) --output-on-failure \
+		-R '^StandardLibraryTests\.' \
+		-E '^StandardLibraryTests\.FlechaModules$$'
 
 test-stress: build-tests
 	ctest --test-dir $(TEST_BUILD_DIR) --output-on-failure \
@@ -173,6 +232,7 @@ test-semantic: build-tests
 test-neovim:
 	NVIM_LOG_FILE=/dev/null nvim --headless -u NONE -i NONE -n \
 		--cmd 'set runtimepath^=$(CURDIR)/editors/neovim' \
+		--cmd 'let g:flecha_lsp_autostart=0' \
 		--cmd 'runtime plugin/longbow.vim' \
 		-S editors/neovim/tests/syntax_test.vim
 
@@ -219,7 +279,7 @@ test-sanitizers:
 	ASAN_OPTIONS=detect_leaks=1 \
 	UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 		ctest --test-dir $(SANITIZER_BUILD_DIR) --output-on-failure \
-		-R '^(StandardLibraryTests\.(RawArray|RawArrayScalarTypes|RawArrayStructures|SafeArray\..*|SafeHashMap\..*|BufferedIo\..*)|CompilerDiagnostics\.BufferedIo)$$'
+		-R '^(StandardLibraryTests\.(RawArray|RawArrayScalarTypes|RawArrayStructures|SafeArray\..*|SafeHashMap\..*|BufferedIo\..*|Stream\.read_all_allocation_failure_.*)|CompilerDiagnostics\.BufferedIo)$$'
 
 llvm-poc: build
 	$(BUILD_DIR)/flecha --emit-llvm examples/llvm_poc.fl \

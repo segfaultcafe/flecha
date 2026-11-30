@@ -36,6 +36,15 @@ where supported, flushes standard error, and terminates with `SIGABRT` on POSIX
 hosts. Explicit crashes are not synthesized segmentation faults, and ordinary
 interrupts such as `SIGINT` are not reclassified as crashes.
 
+Compiler-generated index and slice checks use the additive
+`flecha_runtime_v1_bounds_error` and `flecha_runtime_v1_slice_bounds_error`
+entry points. They include the rejected index or half-open range, collection
+length, and source location, then reuse the same register, stack-trace, flush,
+and termination path as `flecha_runtime_v1_crash`. The compiler marks these
+calls `noreturn` and keeps `unreachable` after each call so the successful path
+remains optimizable. Signed indices, such as `i32` string-view indices, retain
+their source-language sign in the diagnostic.
+
 `stdin` and `stdinln` lower their prompt values to typed stdout operations,
 flush stdout, and call `flecha_runtime_v1_standard_input_read_line`. The line
 reader consumes the same descriptor-level primitive exposed by
@@ -70,6 +79,16 @@ Flecha string. Capture status is success `0`, out of memory `1`, or invalid
 index `2`; the caller supplies an empty string output, and every failure leaves
 it empty. Argument bytes are preserved exactly as supplied by the host C entry
 environment and are not normalized or validated as Unicode.
+
+An `async void main()` or `async i32 main()` uses the additive
+`flecha_runtime_v1_async_main_run` boundary. The generated host wrapper passes
+only target-layout frame size/alignment, opaque generated callbacks, and the
+completed-value category. The runtime allocates the root frame, drives its
+single-threaded executor until completion, transfers an `i32` result when
+present, and destroys the frame. Root allocation or execution failure prints a
+diagnostic and returns stable nonzero status `70` or `71`, respectively. C++
+executor, poll-context,
+memory-resource, and frame layouts do not cross the public C ABI.
 
 The environment ABI reads and mutates the current process environment through
 explicit name and value byte ranges. `environment_get` clears its owning
@@ -194,9 +213,11 @@ Breaking an existing declaration requires a new ABI version and symbol prefix.
 New symbols may be added to version 1 without changing existing declarations.
 
 The runtime also owns dynamic safety checks. Version 1 provides checked
-`stringv` byte access and substring bounds validation. Invalid indices print a
-runtime diagnostic to standard error and terminate the process rather than
-allowing an out-of-bounds memory access.
+`stringv` byte access and substring bounds validation. Invalid operations print
+a runtime diagnostic to standard error and terminate the process rather than
+allowing an out-of-bounds memory access. Compiler-lowered byte indexing uses
+the structured bounds-error entry point above; the older callable byte-access
+symbol remains part of the versioned ABI.
 
 ## Owning string ABI
 
@@ -440,6 +461,15 @@ the three pointers, calls `invoke`, then calls `destroy` before continuing.
 Owned structure captures add compiler-private liveness bits inside the closure
 environment so the destroy thunk skips values moved out by the once body while
 still destroying untouched or never-invoked captures.
+
+An explicitly empty `once func`, produced from `none`, uses the all-null
+representation already used for moved-from callable storage. Before evaluating
+arguments or making an indirect once call, generated code checks the `invoke`
+field. A null field enters `flecha_runtime_v1_crash` with the call-site source
+location and the message `called an empty once callable`; it is never invoked
+as a native null function pointer. Value comparison with `none` tests this same
+field. The empty value owns no environment and requires no cleanup. Reusable
+callable types do not expose this state at the language level.
 
 Release-package validation executes captureless and capturing callables across
 modules, methods, generic transfers, tuples, arrays, and owned-resource

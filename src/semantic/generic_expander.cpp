@@ -5,7 +5,9 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <string_view>
 
+#include "core/ast_walk.hpp"
 #include "core/parser.hpp"
 #include "core/tokenizer.hpp"
 #include "semantic/semantic_type.hpp"
@@ -16,7 +18,6 @@ using namespace core;
 using diagnostics::DiagnosticCode;
 using Tokens = std::vector<Token>;
 using Arguments = std::vector<Tokens>;
-using Callback = std::function<void(AstNode&, bool)>;
 
 bool IsPrimitiveNumericTypeName(const std::string& name) {
     return name == "i8" || name == "i16" || name == "i32" || name == "i64" ||
@@ -24,260 +25,7 @@ bool IsPrimitiveNumericTypeName(const std::string& name) {
            name == "u64" || name == "usize" || name == "f32" || name == "f64";
 }
 
-// One structural walk is shared by rewriting, substitution-site discovery, and
-// template checks. Re-parsing templates preserves all existing desugarings.
-void Walk(const AstNode& input, const Callback& callback) {
-    auto& node = const_cast<AstNode&>(input);
-    callback(node, true);
-    auto visit = [&](const AstNode& child) { Walk(child, callback); };
-    auto optional = [&](const auto* child) {
-        if (child) visit(*child);
-    };
-    auto list = [&](const auto& children) {
-        for (const auto& child : children) visit(*child);
-    };
-#define NODE(Type) const auto& n = static_cast<const Type&>(node)
-    switch (node.Kind()) {
-        case AstNodeKind::Type: {
-            NODE(TypeNode);
-            optional(n.Target());
-            list(n.Elements());
-            list(n.typeArguments);
-            break;
-        }
-        case AstNodeKind::FunctionDeclaration: {
-            NODE(FunctionDeclaration);
-            visit(n.ReturnType());
-            list(n.Parameters());
-            visit(n.Body());
-            break;
-        }
-        case AstNodeKind::AnonymousFunctionExpression: {
-            NODE(AnonymousFunctionExpression);
-            visit(n.Function());
-            break;
-        }
-        case AstNodeKind::CallableTypeDeclaration: {
-            NODE(CallableTypeDeclaration);
-            list(n.Parameters());
-            list(n.Results());
-            break;
-        }
-        case AstNodeKind::StructureDeclaration: {
-            NODE(StructureDeclaration);
-            list(n.Fields());
-            break;
-        }
-        case AstNodeKind::EnumDeclaration: {
-            NODE(EnumDeclaration);
-            optional(n.BackingType());
-            break;
-        }
-        case AstNodeKind::TypeSetDeclaration: {
-            NODE(TypeSetDeclaration);
-            list(n.Members());
-            break;
-        }
-        case AstNodeKind::ModuleConstantDeclaration: {
-            NODE(ModuleConstantDeclaration);
-            visit(n.Type());
-            visit(n.Initializer());
-            break;
-        }
-        case AstNodeKind::StructureField: {
-            NODE(StructureField);
-            visit(n.Type());
-            optional(n.Initializer());
-            break;
-        }
-        case AstNodeKind::Parameter: {
-            NODE(Parameter);
-            visit(n.Type());
-            optional(n.DefaultValue());
-            break;
-        }
-        case AstNodeKind::BlockStatement: {
-            NODE(BlockStatement);
-            list(n.Statements());
-            break;
-        }
-        case AstNodeKind::ReturnStatement: {
-            NODE(ReturnStatement);
-            optional(n.Value());
-            break;
-        }
-        case AstNodeKind::AlsoClause: {
-            NODE(AlsoClause);
-            visit(n.Condition());
-            visit(n.Body());
-            break;
-        }
-        case AstNodeKind::ConditionalBranch: {
-            NODE(ConditionalBranch);
-            visit(n.Condition());
-            visit(n.Body());
-            optional(n.Also());
-            break;
-        }
-        case AstNodeKind::IfStatement: {
-            NODE(IfStatement);
-            visit(n.PrimaryBranch());
-            list(n.ElseIfBranches());
-            optional(n.ElseBody());
-            break;
-        }
-        case AstNodeKind::WhileStatement: {
-            NODE(WhileStatement);
-            visit(n.Condition());
-            visit(n.Body());
-            optional(n.Also());
-            optional(n.Update());
-            break;
-        }
-        case AstNodeKind::RangeStatement: {
-            NODE(RangeStatement);
-            visit(n.Expansion());
-            break;
-        }
-        case AstNodeKind::VariableDeclarationStatement: {
-            NODE(VariableDeclarationStatement);
-            optional(n.ExplicitType());
-            optional(n.Initializer());
-            break;
-        }
-        case AstNodeKind::DestructureStatement: {
-            NODE(DestructureStatement);
-            list(n.Bindings());
-            visit(n.Value());
-            break;
-        }
-        case AstNodeKind::DestructureBinding: {
-            NODE(DestructureBinding);
-            optional(n.ExplicitType());
-            break;
-        }
-        case AstNodeKind::DeferStatement: {
-            NODE(DeferStatement);
-            visit(n.Call());
-            break;
-        }
-        case AstNodeKind::ExpressionStatement: {
-            NODE(ExpressionStatement);
-            visit(n.Value());
-            break;
-        }
-        case AstNodeKind::TupleExpression: {
-            NODE(TupleExpression);
-            list(n.Elements());
-            break;
-        }
-        case AstNodeKind::ArrayExpression: {
-            NODE(ArrayExpression);
-            list(n.Elements());
-            break;
-        }
-        case AstNodeKind::MatchExpression: {
-            NODE(MatchExpression);
-            visit(n.Value());
-            list(n.Arms());
-            break;
-        }
-        case AstNodeKind::MatchArm: {
-            NODE(MatchArm);
-            visit(n.Value());
-            break;
-        }
-        case AstNodeKind::NameExpression: {
-            NODE(NameExpression);
-            list(n.typeArguments);
-            break;
-        }
-        case AstNodeKind::ParenthesizedExpression: {
-            NODE(ParenthesizedExpression);
-            visit(n.Inner());
-            break;
-        }
-        case AstNodeKind::CastExpression: {
-            NODE(CastExpression);
-            visit(n.Value());
-            visit(n.TargetType());
-            break;
-        }
-        case AstNodeKind::IsOfExpression: {
-            NODE(IsOfExpression);
-            visit(n.Value());
-            visit(n.Target());
-            break;
-        }
-        case AstNodeKind::UnaryExpression: {
-            NODE(UnaryExpression);
-            visit(n.Operand());
-            break;
-        }
-        case AstNodeKind::BinaryExpression: {
-            NODE(BinaryExpression);
-            visit(n.Left());
-            visit(n.Right());
-            break;
-        }
-        case AstNodeKind::AssignmentExpression: {
-            NODE(AssignmentExpression);
-            visit(n.Target());
-            visit(n.Value());
-            break;
-        }
-        case AstNodeKind::CallExpression: {
-            NODE(CallExpression);
-            visit(n.Callee());
-            optional(n.TypeArgument());
-            list(n.Arguments());
-            break;
-        }
-        case AstNodeKind::MemberCallExpression: {
-            NODE(MemberCallExpression);
-            visit(n.Receiver());
-            list(n.typeArguments);
-            list(n.Arguments());
-            break;
-        }
-        case AstNodeKind::MemberAccessExpression: {
-            NODE(MemberAccessExpression);
-            visit(n.Receiver());
-            break;
-        }
-        case AstNodeKind::SliceExpression: {
-            NODE(SliceExpression);
-            visit(n.Receiver());
-            optional(n.Start());
-            optional(n.End());
-            break;
-        }
-        case AstNodeKind::IndexExpression: {
-            NODE(IndexExpression);
-            visit(n.Receiver());
-            visit(n.Index());
-            break;
-        }
-        case AstNodeKind::BuildExpression: {
-            NODE(BuildExpression);
-            visit(n.Type());
-            visit(n.Body());
-            break;
-        }
-        case AstNodeKind::CompilationUnit:
-        case AstNodeKind::AnonymousCapture:
-        case AstNodeKind::ErrorDeclaration:
-        case AstNodeKind::DecorationDeclaration:
-        case AstNodeKind::ProceedStatement:
-        case AstNodeKind::BreakStatement:
-        case AstNodeKind::JumpToStatement:
-        case AstNodeKind::PositionStatement:
-        case AstNodeKind::LiteralExpression:
-            break;
-    }
-#undef NODE
-    callback(node, false);
-}
+using core::WalkAst;
 std::string Name(const Declaration& declaration) {
     if (declaration.Kind() == AstNodeKind::FunctionDeclaration) {
         const auto& function =
@@ -288,6 +36,8 @@ std::string Name(const Declaration& declaration) {
         return static_cast<const StructureDeclaration&>(declaration).Name();
     if (declaration.Kind() == AstNodeKind::EnumDeclaration)
         return static_cast<const EnumDeclaration&>(declaration).Name();
+    if (declaration.Kind() == AstNodeKind::InterfaceDeclaration)
+        return static_cast<const InterfaceDeclaration&>(declaration).Name();
     if (declaration.Kind() == AstNodeKind::CallableTypeDeclaration)
         return static_cast<const CallableTypeDeclaration&>(declaration).Name();
     if (declaration.Kind() == AstNodeKind::TypeSetDeclaration)
@@ -313,6 +63,41 @@ std::string Key(const Arguments& arguments) {
     }
     return key;
 }
+
+void AppendIdentityComponent(std::string& result, std::string_view value) {
+    result += std::to_string(value.size()) + ":" + std::string(value);
+}
+
+std::string DeclarationIdentity(const Declaration& declaration) {
+    if (!declaration.specializationIdentity.empty())
+        return declaration.specializationIdentity;
+    std::string result;
+    AppendIdentityComponent(result, declaration.moduleId);
+    AppendIdentityComponent(result, Name(declaration));
+    return result;
+}
+
+std::string SpecializationIdentity(const Declaration& origin,
+                                   const Arguments& arguments,
+                                   const CompilationUnit& unit) {
+    std::string result = DeclarationIdentity(origin);
+    result += "<";
+    for (const Tokens& argument : arguments) {
+        result += "[";
+        for (const Token& token : argument) {
+            result += std::to_string(static_cast<int>(token.type)) + ":";
+            const auto alias = unit.genericAliases.find(token.value);
+            if (alias == unit.genericAliases.end())
+                AppendIdentityComponent(result, token.value);
+            else
+                AppendIdentityComponent(result,
+                                        DeclarationIdentity(*alias->second));
+        }
+        result += "]";
+    }
+    result += ">";
+    return result;
+}
 struct Instance {
     const Declaration* origin;
     Declaration* concrete;
@@ -335,6 +120,13 @@ class Expander {
             modules[module.sourceId] = &module;
         auto originals = unit.TakeDeclarations();
         for (const auto& d : originals) {
+            // Behaviors are not callable or explicitly instantiable
+            // declarations.
+            if (d->Kind() == AstNodeKind::BehaviorDeclaration) {
+                behaviors.push_back(
+                    static_cast<const BehaviorDeclaration*>(d.get()));
+                continue;
+            }
             if (d->Kind() == AstNodeKind::FunctionDeclaration &&
                 !static_cast<const FunctionDeclaration&>(*d).Owner().empty()) {
                 methods.push_back(
@@ -446,12 +238,112 @@ class Expander {
             locals.emplace_back();
             localTypes.clear();
             localTypes.emplace_back();
-            Walk(*current,
-                 [&](AstNode& node, bool enter) { Rewrite(node, enter); });
+            WalkAst(*current,
+                    [&](AstNode& node, bool enter) { Rewrite(node, enter); });
         }
     }
 
+    void IndexExpandedUnit() {
+        incremental = true;
+        for (const auto& module : unit.modules)
+            modules[module.sourceId] = &module;
+        for (const auto& [alias, declaration] : unit.genericAliases)
+            aliases.try_emplace(declaration, alias);
+        const auto index = [&](const auto& list) {
+            for (const auto& d : list) {
+                if (d->Kind() == AstNodeKind::BehaviorDeclaration) {
+                    behaviors.push_back(
+                        static_cast<const BehaviorDeclaration*>(d.get()));
+                    continue;
+                }
+                if (d->Kind() == AstNodeKind::FunctionDeclaration &&
+                    !static_cast<const FunctionDeclaration&>(*d)
+                         .Owner()
+                         .empty())
+                    methods.push_back(
+                        static_cast<const FunctionDeclaration*>(d.get()));
+                else
+                    declarations.try_emplace(
+                        std::make_pair(d->moduleId, Name(*d)), d.get());
+                if (d->specializationOrigin) {
+                    const auto* origin = d->specializationOrigin;
+                    if (origin->genericParameters.size() ==
+                        d->specializationArguments.size())
+                        cache[{origin, Key(d->specializationArguments)}] =
+                            d.get();
+                    if (d->Kind() == AstNodeKind::StructureDeclaration)
+                        instances.push_back(
+                            {origin, d.get(), d->specializationArguments});
+                }
+            }
+        };
+        index(unit.genericTemplates);
+        index(unit.typeSets);
+        index(unit.Declarations());
+        for (const auto* method : methods) {
+            const auto owner =
+                declarations.find({method->moduleId, method->Owner()});
+            if (owner == declarations.end()) continue;
+            if (Template(*method))
+                genericMethods[owner->second].push_back(method);
+            else
+                concreteMethods[{owner->second, Name(*method)}] = method;
+        }
+        for (const auto& [owner, methods] : genericMethods)
+            if (owner->genericParameters.empty())
+                instances.push_back(
+                    {owner, const_cast<Declaration*>(owner), {}});
+        generatedDeclarations = std::count_if(
+            unit.Declarations().begin(), unit.Declarations().end(),
+            [](const auto& declaration) {
+                return declaration->specializationOrigin != nullptr;
+            });
+    }
+    void PrepareBehaviorQueries(const BehaviorDeclaration& behavior,
+                                const FunctionDeclaration& function) {
+        IndexExpandedUnit();
+        const auto firstNew = unit.Declarations().size();
+        current = const_cast<BehaviorDeclaration*>(&behavior);
+        std::set<std::string> binders{behavior.targetParameter};
+        WalkAst(function.Body(), [&](AstNode& node, bool enter) {
+            if (enter && node.Kind() == AstNodeKind::FieldIterationStatement)
+                binders.insert(
+                    static_cast<const FieldIterationStatement&>(node).binder);
+        });
+        WalkAst(function.Body(), [&](AstNode& node, bool enter) {
+            if (!enter || node.Kind() != AstNodeKind::IsOfExpression) return;
+            auto& query = static_cast<IsOfExpression&>(node);
+            bool dependent = false;
+            WalkAst(query.Target(), [&](AstNode& target, bool entry) {
+                if (entry && target.Kind() == AstNodeKind::Type)
+                    dependent |= binders.contains(
+                        static_cast<const TypeNode&>(target).Name());
+            });
+            if (!dependent && !SliceBinder(query.Target())) PrepareIsOf(query);
+        });
+        for (std::size_t i = firstNew;
+             i < unit.Declarations().size() && !failedBudget; ++i)
+            RewriteDeclaration(*unit.Declarations()[i]);
+    }
+    void Resume(FunctionDeclaration& function) {
+        IndexExpandedUnit();
+        const auto firstNew = unit.Declarations().size();
+        RewriteDeclaration(function);
+        for (std::size_t i = firstNew;
+             i < unit.Declarations().size() && !failedBudget; ++i)
+            RewriteDeclaration(*unit.Declarations()[i]);
+    }
+
    private:
+    void RewriteDeclaration(Declaration& declaration) {
+        current = &declaration;
+        locals.clear();
+        locals.emplace_back();
+        localTypes.clear();
+        localTypes.emplace_back();
+        WalkAst(declaration,
+                [&](AstNode& node, bool enter) { Rewrite(node, enter); });
+    }
     void Error(source::SourceRange range, const std::string& message) {
         diagnostics.Report(DiagnosticCode::InvalidGeneric, range, message);
     }
@@ -489,6 +381,129 @@ class Expander {
             tokens.erase(tokens.begin());
         return tokens;
     }
+    const Declaration* NominalDeclaration(const Tokens& tokens) const {
+        std::size_t index = 0;
+        while (index < tokens.size() &&
+               (tokens[index].type == TokenType::Const ||
+                tokens[index].type == TokenType::Own ||
+                tokens[index].type == TokenType::Lend))
+            ++index;
+        if (index + 1 != tokens.size() ||
+            tokens[index].type != TokenType::Identifier)
+            return nullptr;
+        const auto found = unit.genericAliases.find(tokens[index].value);
+        return found == unit.genericAliases.end() ? nullptr : found->second;
+    }
+    const DecorationDeclaration* DecorationOwner(
+        const DecorationApplication& application, const Declaration& context) {
+        std::string name;
+        for (const auto& component : application.path) {
+            if (!name.empty()) name += "::";
+            name += component;
+        }
+        const auto* declaration =
+            LookupFrom(name, context, application.range, false);
+        // Match decoration resolution: @alias also names the exported
+        // decoration with that name in the imported module.
+        if (application.path.size() == 1 &&
+            (!declaration ||
+             declaration->Kind() != AstNodeKind::DecorationDeclaration))
+            declaration = LookupFrom(name + "::" + name, context,
+                                     application.range, false);
+        return declaration &&
+                       declaration->Kind() == AstNodeKind::DecorationDeclaration
+                   ? static_cast<const DecorationDeclaration*>(declaration)
+                   : nullptr;
+    }
+    bool Activates(const Declaration& target,
+                   const BehaviorDeclaration& behavior) {
+        const auto kind = target.Kind() == AstNodeKind::StructureDeclaration
+                              ? DecorationTarget::Structure
+                          : target.Kind() == AstNodeKind::EnumDeclaration
+                              ? DecorationTarget::Enum
+                              : DecorationTarget::Invalid;
+        if (kind == DecorationTarget::Invalid || behavior.target != kind ||
+            !behavior.validParameter)
+            return false;
+        const auto* decoration = DecorationOwner(behavior.decoration, behavior);
+        if (!decoration || !decoration->HasBody() ||
+            decoration->moduleId != behavior.moduleId)
+            return false;
+        const auto applied = [&](const auto& applications,
+                                 DecorationTarget category) {
+            const bool accepts = std::any_of(
+                decoration->Signatures().begin(),
+                decoration->Signatures().end(), [&](const auto& signature) {
+                    return signature.target == category;
+                });
+            if (!accepts) return false;
+            return std::any_of(applications.begin(), applications.end(),
+                               [&](const auto& application) {
+                                   return DecorationOwner(application,
+                                                          target) == decoration;
+                               });
+        };
+        if (applied(target.decorations, kind)) return true;
+        if (kind == DecorationTarget::Structure)
+            for (const auto& field :
+                 static_cast<const StructureDeclaration&>(target).Fields())
+                if (applied(field->Decorations(),
+                            DecorationTarget::StructureField))
+                    return true;
+        return false;
+    }
+    bool ImplementsInterface(const Declaration& declaration,
+                             const Declaration& target,
+                             std::set<const Declaration*>& visiting) {
+        if (&declaration == &target) return true;
+        if (!visiting.insert(&declaration).second) return false;
+        const std::vector<NominalParent>* relations = nullptr;
+        if (declaration.Kind() == AstNodeKind::InterfaceDeclaration)
+            relations = &static_cast<const InterfaceDeclaration&>(declaration)
+                             .Parents();
+        else if (declaration.Kind() == AstNodeKind::StructureDeclaration)
+            relations = &static_cast<const StructureDeclaration&>(declaration)
+                             .Conformances();
+        else if (declaration.Kind() == AstNodeKind::EnumDeclaration)
+            relations = &static_cast<const EnumDeclaration&>(declaration)
+                             .Conformances();
+        if (relations != nullptr)
+            for (const NominalParent& relation : *relations) {
+                const Declaration* parent = LookupFrom(
+                    relation.name, declaration, relation.range, false);
+                if (parent != nullptr &&
+                    parent->Kind() == AstNodeKind::InterfaceDeclaration &&
+                    ImplementsInterface(*parent, target, visiting)) {
+                    visiting.erase(&declaration);
+                    return true;
+                }
+            }
+        // Generic specialization precedes semantic behavior registration. Use
+        // direct, nominal promises here without mutating AST conformances.
+        // The semantic transaction must still validate metadata, contracts,
+        // root conflicts and selected bodies before publishing any result.
+        for (const auto* behavior : behaviors)
+            if (Activates(declaration, *behavior))
+                for (const auto& root : behavior->roots) {
+                    const auto* parent =
+                        LookupFrom(root.name, *behavior, root.range, false);
+                    if (parent &&
+                        parent->Kind() == AstNodeKind::InterfaceDeclaration &&
+                        ImplementsInterface(*parent, target, visiting)) {
+                        visiting.erase(&declaration);
+                        return true;
+                    }
+                }
+        visiting.erase(&declaration);
+        return false;
+    }
+    bool ImplementsInterface(const Tokens& argument,
+                             const Declaration& target) {
+        const Declaration* concrete = NominalDeclaration(argument);
+        if (concrete == nullptr) return false;
+        std::set<const Declaration*> visiting;
+        return ImplementsInterface(*concrete, target, visiting);
+    }
     const Declaration* LookupFrom(const std::string& name,
                                   const Declaration& context,
                                   source::SourceRange range,
@@ -510,8 +525,10 @@ class Expander {
             Error(range, "unknown type set '" + setName + "'");
             return false;
         }
+        if (declaration->Kind() == AstNodeKind::InterfaceDeclaration)
+            return ImplementsInterface(argument, *declaration);
         if (declaration->Kind() != AstNodeKind::TypeSetDeclaration) {
-            Error(range, "'" + setName + "' is not a type set");
+            Error(range, "'" + setName + "' is not a type set or interface");
             return false;
         }
         if (!visiting.insert(declaration).second) {
@@ -720,8 +737,11 @@ class Expander {
         if (const auto found = aliases.find(&declaration);
             found != aliases.end())
             return found->second;
-        const std::string alias =
-            "$generic_alias" + std::to_string(aliases.size());
+        std::size_t index = unit.genericAliases.size();
+        while (unit.genericAliases.contains("$generic_alias" +
+                                            std::to_string(index)))
+            ++index;
+        const std::string alias = "$generic_alias" + std::to_string(index);
         aliases[&declaration] = alias;
         unit.genericAliases[alias] = &declaration;
         return alias;
@@ -788,9 +808,24 @@ class Expander {
             if (type.TypeForm() == TypeKind::Array ||
                 type.TypeForm() == TypeKind::Slice) {
                 emit(TokenType::LBracket, "[");
-                if (type.TypeForm() == TypeKind::Array)
-                    emit(TokenType::NumberLiteral,
-                         std::to_string(type.Length()));
+                if (type.TypeForm() == TypeKind::Array) {
+                    if (type.LengthName().empty()) {
+                        emit(TokenType::NumberLiteral,
+                             std::to_string(type.Length()));
+                    } else {
+                        const std::size_t separator =
+                            type.LengthName().find("::");
+                        if (separator == std::string::npos) {
+                            emit(TokenType::Identifier, type.LengthName());
+                        } else {
+                            emit(TokenType::Identifier,
+                                 type.LengthName().substr(0, separator));
+                            emit(TokenType::Scope, "::");
+                            emit(TokenType::Identifier,
+                                 type.LengthName().substr(separator + 2));
+                        }
+                    }
+                }
                 emit(TokenType::RBracket, "]");
             }
             auto child =
@@ -850,9 +885,10 @@ class Expander {
             if (!set)
                 Error(declaration.Range(),
                       "unknown type set '" + constraint + "'");
-            else if (set->Kind() != AstNodeKind::TypeSetDeclaration)
+            else if (set->Kind() != AstNodeKind::TypeSetDeclaration &&
+                     set->Kind() != AstNodeKind::InterfaceDeclaration)
                 Error(declaration.Range(),
-                      "'" + constraint + "' is not a type set");
+                      "'" + constraint + "' is not a type set or interface");
             else if (constraintApi->exported && !set->exported)
                 Error(declaration.Range(),
                       "exported generics cannot use non-exported type sets");
@@ -907,7 +943,7 @@ class Expander {
             for (const auto& result : callable.Results())
                 ValidateApiType(*result, declaration, parameters);
         }
-        Walk(declaration, [&](AstNode& node, bool enter) {
+        WalkAst(declaration, [&](AstNode& node, bool enter) {
             if (!enter) return;
             std::string name;
             if (node.Kind() == AstNodeKind::Parameter)
@@ -922,9 +958,273 @@ class Expander {
                     "value declaration shadows type parameter '" + name + "'");
         });
     }
+    using Bindings = std::map<std::string, Tokens>;
+
+    // Type patterns bind only a fresh, unqualified element name. Existing
+    // names retain their nominal or generic identity.
+    const TypeNode* SliceBinder(const TypeNode& type) const {
+        if (type.TypeForm() != TypeKind::Slice ||
+            type.Contract() != OwnershipContract::Own)
+            return nullptr;
+        const auto* element = type.Target();
+        if (element->TypeForm() != TypeKind::Named ||
+            !element->typeArguments.empty() || element->IsConst() ||
+            element->Contract() != OwnershipContract::None ||
+            element->Name().find("::") != std::string::npos)
+            return nullptr;
+        return element;
+    }
+    Tokens BoundTypeTokens(const TypeNode& type, const Declaration& origin,
+                           const Bindings& bindings) {
+        if (type.TypeForm() == TypeKind::Named) {
+            if (auto found = bindings.find(type.Name());
+                found != bindings.end()) {
+                Tokens result = found->second;
+                if (type.IsConst()) {
+                    auto position = result.begin();
+                    if (position != result.end() &&
+                        position->type == TokenType::Own)
+                        ++position;
+                    if (position == result.end() ||
+                        position->type != TokenType::Const)
+                        result.insert(position, Token(TokenType::Const, "const",
+                                                      type.Range()));
+                }
+                return result;
+            }
+        }
+        if (type.Target()) {
+            auto shell = CopyType(type);
+            // Canonicalize the outer syntax with a primitive placeholder; the
+            // element may itself be a pattern-bound type.
+            *shell->Target() = TypeNode(type.Range(), PrimitiveType::I32);
+            Tokens result = TypeTokens(*shell, origin.moduleId);
+            result.pop_back();
+            auto element = BoundTypeTokens(*type.Target(), origin, bindings);
+            result.insert(result.end(), element.begin(), element.end());
+            return result;
+        }
+        auto concrete = CopyType(type);
+        return TypeTokens(*concrete, origin.moduleId);
+    }
+    std::optional<bool> SpecializationQuery(const Expression& expression,
+                                            const Declaration& origin,
+                                            Bindings& bindings) {
+        if (expression.Kind() != AstNodeKind::IsOfExpression) return {};
+        const auto& query = static_cast<const IsOfExpression&>(expression);
+        if (query.Value().Kind() != AstNodeKind::NameExpression) return {};
+        const auto& receiver =
+            static_cast<const NameExpression&>(query.Value());
+        const auto found = bindings.find(receiver.Name());
+        if (found == bindings.end()) return {};
+        const Tokens argument = found->second;
+        if (const auto* binder = SliceBinder(query.Target());
+            binder && !bindings.contains(binder->Name()) &&
+            !LookupFrom(binder->Name(), origin, binder->Range(), false)) {
+            std::size_t index = 0;
+            if (index == argument.size() ||
+                argument[index++].type != TokenType::Own)
+                return false;
+            if (index < argument.size() &&
+                argument[index].type == TokenType::Const)
+                ++index;
+            if (index + 2 >= argument.size() ||
+                argument[index].type != TokenType::LBracket ||
+                argument[index + 1].type != TokenType::RBracket)
+                return false;
+            bindings[binder->Name()] =
+                Tokens(argument.begin() + index + 2, argument.end());
+            return true;
+        }
+        if (query.Target().Target())
+            return Key({argument}) ==
+                   Key({BoundTypeTokens(query.Target(), origin, bindings)});
+        return MatchesIsOfTarget(argument, query, origin, bindings);
+    }
+    Tokens SpecializeTokens(const Declaration& origin, const Bindings& bindings,
+                            const std::string& name, const std::string& owner) {
+        const auto rangeOf = [&](const auto& self,
+                                 const AstNode& node) -> source::SourceRange {
+            auto range = node.Range();
+            const auto extend = [&](const auto& arguments) {
+                for (const auto& argument : arguments) {
+                    auto end = self(self, *argument).end;
+                    if (end.offset > range.end.offset) range.end = end;
+                }
+            };
+            if (node.Kind() == AstNodeKind::Type)
+                extend(static_cast<const TypeNode&>(node).typeArguments);
+            if (node.Kind() == AstNodeKind::NameExpression)
+                extend(static_cast<const NameExpression&>(node).typeArguments);
+            return range;
+        };
+        std::set<std::size_t> sites;
+        WalkAst(origin, [&](AstNode& node, bool enter) {
+            if (!enter) return;
+            std::string identifier;
+            if (node.Kind() == AstNodeKind::Type)
+                identifier = static_cast<TypeNode&>(node).Name();
+            if (node.Kind() == AstNodeKind::NameExpression)
+                identifier = static_cast<NameExpression&>(node).Name();
+            if (identifier.empty()) return;
+            for (const auto& token : origin.templateTokens)
+                if (token.value == identifier &&
+                    token.range.start.offset >= node.Range().start.offset &&
+                    token.range.end.offset <= node.Range().end.offset)
+                    sites.insert(token.range.start.offset);
+        });
+        const auto append = [](Tokens& result, Tokens source) {
+            result.insert(result.end(), source.begin(), source.end());
+        };
+        const auto raw = [&](source::SourceRange range, const Bindings& scope) {
+            Tokens result;
+            for (std::size_t i = 0; i < origin.templateTokens.size(); ++i) {
+                Token token = origin.templateTokens[i];
+                if (token.range.start.offset < range.start.offset ||
+                    token.range.end.offset > range.end.offset)
+                    continue;
+                bool erased = false;
+                for (const auto& [begin, end] : origin.parameterTokenRanges)
+                    if (i >= begin && i < end) erased = true;
+                if (erased) continue;
+                if (i == origin.nameTokenIndex)
+                    token.value = name;
+                else if (!owner.empty() && i == origin.ownerTokenIndex)
+                    token.value = owner;
+                else if (sites.contains(token.range.start.offset) &&
+                         scope.contains(token.value)) {
+                    Tokens arguments = scope.at(token.value);
+                    if (!result.empty() &&
+                        result.back().type == TokenType::Const &&
+                        !arguments.empty() &&
+                        (arguments.front().type == TokenType::Own ||
+                         arguments.front().type == TokenType::Lend)) {
+                        auto qualifier = result.back();
+                        result.pop_back();
+                        result.push_back(arguments.front());
+                        arguments.erase(arguments.begin());
+                        result.push_back(qualifier);
+                    }
+                    for (auto argument : arguments) {
+                        argument.range = token.range;
+                        if (argument.type == TokenType::Const &&
+                            !result.empty() &&
+                            result.back().type == TokenType::Const)
+                            continue;
+                        result.push_back(std::move(argument));
+                    }
+                    continue;
+                }
+                result.push_back(std::move(token));
+            }
+            return result;
+        };
+        const auto rewrite = [&](const auto& self, const AstNode& node,
+                                 const Bindings& scope) -> Tokens {
+            if (node.Kind() == AstNodeKind::IfStatement) {
+                const auto& statement = static_cast<const IfStatement&>(node);
+                std::vector<const ConditionalBranch*> branches{
+                    &statement.PrimaryBranch()};
+                for (const auto& branch : statement.ElseIfBranches())
+                    branches.push_back(branch.get());
+                const auto emit = [&](const auto& next,
+                                      std::size_t index) -> Tokens {
+                    if (index == branches.size())
+                        return statement.ElseBody()
+                                   ? self(self, *statement.ElseBody(), scope)
+                                   : Tokens{};
+                    const auto& branch = *branches[index];
+                    Bindings bound = scope;
+                    auto constant =
+                        SpecializationQuery(branch.Condition(), origin, bound);
+                    if (constant && !*constant) return next(next, index + 1);
+                    // Keep a real lexical block and preserve also's original
+                    // conditional execution. No bindings escape to
+                    // alternatives.
+                    if (constant && !branch.Also())
+                        return self(self, branch.Body(), bound);
+                    Tokens result{Token(TokenType::If, "if", branch.Range())};
+                    if (constant)
+                        result.emplace_back(TokenType::True, "true",
+                                            branch.Condition().Range());
+                    else
+                        append(result, self(self, branch.Condition(), scope));
+                    append(result, self(self, branch.Body(), bound));
+                    if (branch.Also()) {
+                        result.emplace_back(TokenType::Also, "also",
+                                            branch.Also()->Range());
+                        append(result,
+                               self(self, branch.Also()->Condition(), scope));
+                        append(result,
+                               self(self, branch.Also()->Body(), scope));
+                    }
+                    if (!constant) {
+                        auto alternative = next(next, index + 1);
+                        if (!alternative.empty()) {
+                            result.emplace_back(TokenType::Else, "else",
+                                                branch.Range());
+                            append(result, std::move(alternative));
+                        }
+                    }
+                    return result;
+                };
+                return emit(emit, 0);
+            }
+            if (const auto* expression =
+                    dynamic_cast<const Expression*>(&node)) {
+                Bindings bound = scope;
+                if (auto result =
+                        SpecializationQuery(*expression, origin, bound))
+                    return {Token(*result ? TokenType::True : TokenType::False,
+                                  *result ? "true" : "false", node.Range())};
+            }
+            // Rewrite a type/name as one range so qualifiers and substituted
+            // ownership tokens stay together.
+            if (node.Kind() == AstNodeKind::Type ||
+                node.Kind() == AstNodeKind::NameExpression)
+                return raw(rangeOf(rangeOf, node), scope);
+            std::vector<const AstNode*> children;
+            if (node.Kind() == AstNodeKind::RangeStatement)
+                children =
+                    static_cast<const RangeStatement&>(node).SyntaxChildren();
+            else {
+                unsigned depth = 0;
+                WalkAst(node, [&](AstNode& child, bool enter) {
+                    if (enter) {
+                        if (depth == 1) children.push_back(&child);
+                        ++depth;
+                    } else
+                        --depth;
+                });
+            }
+            std::sort(children.begin(), children.end(), [](auto* a, auto* b) {
+                return a->Range().start.offset < b->Range().start.offset;
+            });
+            Tokens result;
+            auto range = rangeOf(rangeOf, node);
+            auto cursor = range.start;
+            for (auto* child : children) {
+                auto part = rangeOf(rangeOf, *child);
+                if (part.start.offset < cursor.offset ||
+                    part.end.offset > range.end.offset)
+                    continue;
+                append(result, raw({cursor, part.start}, scope));
+                append(result, self(self, *child, scope));
+                cursor = part.end;
+            }
+            append(result, raw({cursor, range.end}, scope));
+            return result;
+        };
+        return rewrite(rewrite, origin, bindings);
+    }
     Declaration* Clone(const Declaration& origin, const Arguments& arguments,
                        const std::string& name, source::SourceRange at,
                        const std::string& owner = {}) {
+        const auto identity = SpecializationIdentity(origin, arguments, unit);
+        for (const auto& existing : unit.Declarations())
+            if (incremental && existing->specializationOrigin == &origin &&
+                existing->specializationIdentity == identity)
+                return existing.get();
         if (!ValidateConstraints(origin, arguments, at)) return nullptr;
         if (generatedDeclarations >= 2048 ||
             (current && current->instantiationOrigins.size() >= 64) ||
@@ -947,95 +1247,7 @@ class Expander {
         std::map<std::string, Tokens> substitutions;
         for (std::size_t i = 0; i < parameters.size(); ++i)
             substitutions[parameters[i]] = arguments[i];
-        std::set<std::size_t> sites;
-        std::map<std::size_t, const IsOfExpression*> isOfSites;
-        Walk(origin, [&](AstNode& node, bool enter) {
-            if (!enter) return;
-            if (node.Kind() == AstNodeKind::IsOfExpression) {
-                const auto& expression =
-                    static_cast<const IsOfExpression&>(node);
-                if (expression.Value().Kind() == AstNodeKind::NameExpression) {
-                    const auto& receiver =
-                        static_cast<const NameExpression&>(expression.Value());
-                    if (substitutions.contains(receiver.Name()))
-                        isOfSites[receiver.Range().start.offset] = &expression;
-                }
-            }
-            std::string parameter;
-            if (node.Kind() == AstNodeKind::Type)
-                parameter = static_cast<TypeNode&>(node).Name();
-            if (node.Kind() == AstNodeKind::NameExpression)
-                parameter = static_cast<NameExpression&>(node).Name();
-            if (!substitutions.contains(parameter)) return;
-            for (const auto& token : origin.templateTokens)
-                if (token.value == parameter &&
-                    token.range.start.offset >= node.Range().start.offset &&
-                    token.range.end.offset <= node.Range().end.offset)
-                    sites.insert(token.range.start.offset);
-        });
-        Tokens tokens;
-        for (std::size_t i = 0; i < origin.templateTokens.size(); ++i) {
-            bool erase = false;
-            for (const auto& [begin, end] : origin.parameterTokenRanges)
-                if (i >= begin && i < end) erase = true;
-            if (erase) continue;
-            Token token = origin.templateTokens[i];
-            // A type parameter is not a value expression after substitution
-            // (`i32.isof<...>` cannot be parsed), so fold these queries while
-            // cloning the specialization.
-            if (const auto found = isOfSites.find(token.range.start.offset);
-                found != isOfSites.end()) {
-                const auto& query = *found->second;
-                const auto& receiver =
-                    static_cast<const NameExpression&>(query.Value());
-                const bool member =
-                    MatchesIsOfTarget(substitutions[receiver.Name()], query,
-                                      origin, substitutions);
-                token.type = member ? TokenType::True : TokenType::False;
-                token.value = member ? "true" : "false";
-                tokens.push_back(std::move(token));
-                while (i + 1 < origin.templateTokens.size() &&
-                       origin.templateTokens[i + 1].range.start.file ==
-                           query.Range().start.file &&
-                       origin.templateTokens[i + 1].range.end.offset <=
-                           query.Range().end.offset)
-                    ++i;
-                continue;
-            }
-            if (i == origin.nameTokenIndex) {
-                token.value = name;
-                tokens.push_back(token);
-            } else if (!owner.empty() && i == origin.ownerTokenIndex) {
-                token.value = owner;
-                tokens.push_back(token);
-            } else if (sites.contains(token.range.start.offset) &&
-                       substitutions.contains(token.value)) {
-                Tokens arguments = substitutions[token.value];
-                // A const-qualified template parameter such as `[]const T`
-                // becomes `[]own const []U` when T is an owning slice. Keep
-                // the ownership contract outermost so the specialized tokens
-                // remain valid type syntax and const qualifies the owner.
-                if (!tokens.empty() && tokens.back().type == TokenType::Const &&
-                    !arguments.empty() &&
-                    (arguments.front().type == TokenType::Own ||
-                     arguments.front().type == TokenType::Lend)) {
-                    Token qualifier = std::move(tokens.back());
-                    tokens.pop_back();
-                    Token contract = std::move(arguments.front());
-                    arguments.erase(arguments.begin());
-                    tokens.push_back(std::move(contract));
-                    tokens.push_back(std::move(qualifier));
-                }
-                for (auto argument : arguments) {
-                    argument.range = token.range;
-                    if (argument.type == TokenType::Const && !tokens.empty() &&
-                        tokens.back().type == TokenType::Const)
-                        continue;
-                    tokens.push_back(std::move(argument));
-                }
-            } else
-                tokens.push_back(token);
-        }
+        Tokens tokens = SpecializeTokens(origin, substitutions, name, owner);
         generatedTokens += tokens.size();
         ++generatedDeclarations;
         if (generatedTokens > 1000000) {
@@ -1094,6 +1306,9 @@ class Expander {
         if (current)
             concrete->instantiationOrigins = current->instantiationOrigins;
         concrete->instantiationOrigins.push_back(at);
+        concrete->specializationIdentity = identity;
+        concrete->specializationOrigin = &origin;
+        concrete->specializationArguments = arguments;
         concrete->specializationName = Name(origin) + "<";
         for (std::size_t i = 0; i < arguments.size(); ++i) {
             if (i) concrete->specializationName += ", ";
@@ -1141,16 +1356,17 @@ class Expander {
             current = concrete;
             for (const auto& field :
                  static_cast<StructureDeclaration&>(*concrete).Fields())
-                Walk(field->Type(), [&](AstNode& node, bool enter) {
+                WalkAst(field->Type(), [&](AstNode& node, bool enter) {
                     if (enter && node.Kind() == AstNodeKind::Type)
                         Rewrite(node, true);
                 });
             current = saved;
             for (const auto* method : genericMethods[instance.origin])
-                if (!method->IsCrashable() &&
-                    method->genericParameters.empty() &&
-                    (method->Name() == "init" || method->Name() == "zero" ||
-                     method->Name() == "tear"))
+                if (method->genericParameters.empty() &&
+                    (method->HasModifier(FunctionModifier::Override) ||
+                     (!method->IsCrashable() &&
+                      (method->Name() == "init" || method->Name() == "zero" ||
+                       method->Name() == "tear"))))
                     if (auto* clone = Clone(*method, arguments, method->Name(),
                                             at, Name(*concrete)))
                         concreteMethods[{concrete, Name(*clone)}] =
@@ -1272,7 +1488,8 @@ class Expander {
         } else
             result = std::make_unique<TypeNode>(
                 source.Range(), source.TypeForm(), CopyType(*source.Target()),
-                source.IsConst(), source.QualifierRange(), source.Length());
+                source.IsConst(), source.QualifierRange(), source.Length(),
+                source.LengthName(), source.LengthRange());
         for (const auto& type : source.typeArguments)
             result->typeArguments.push_back(CopyType(*type));
         result->SetContract(source.Contract());
@@ -1378,6 +1595,8 @@ class Expander {
             if (set && set->Kind() == AstNodeKind::TypeSetDeclaration)
                 return Satisfies(argument, target.Name(), origin,
                                  target.Range());
+            if (set && set->Kind() == AstNodeKind::InterfaceDeclaration)
+                return ImplementsInterface(argument, *set);
         }
         auto concrete = CopyType(target);
         Declaration* saved = current;
@@ -1854,7 +2073,7 @@ class Expander {
         // Function signatures resolve at module scope; body applications must
         // honor local shadowing just like ordinary type syntax.
         if (locals.size() <= 1) return;
-        Walk(type, [&](AstNode& node, bool enter) {
+        WalkAst(type, [&](AstNode& node, bool enter) {
             if (!enter || node.Kind() != AstNodeKind::Type) return;
             const auto& named = static_cast<const TypeNode&>(node);
             if (named.TypeForm() == TypeKind::Named && Local(named.Name()))
@@ -2112,18 +2331,23 @@ class Expander {
                   "unknown generic method or wrong type argument count for '" +
                       call.Member() + "'");
         if (!found) return;
-        call.Rename(requestNames[key]);
+        const auto selected = concreteMethods.find(
+            {owner, request.concreteName + (request.crashable ? "!" : "")});
+        call.Rename(selected != concreteMethods.end() ? selected->second->Name()
+                                                      : requestNames[key]);
         call.typeArguments.clear();
     }
     CompilationUnit& unit;
     diagnostics::DiagnosticBag& diagnostics;
     Declaration* current = nullptr;
     bool failedBudget = false;
+    bool incremental = false;
     std::size_t generatedTokens = 0, generatedDeclarations = 0;
     std::map<std::string, const Module*> modules;
     std::map<std::pair<std::string, std::string>, const Declaration*>
         declarations;
     std::vector<const FunctionDeclaration*> methods;
+    std::vector<const BehaviorDeclaration*> behaviors;
     std::map<const Declaration*, std::vector<const FunctionDeclaration*>>
         genericMethods;
     std::map<const Declaration*, std::string> aliases;
@@ -2149,6 +2373,17 @@ class Expander {
 void ExpandGenerics(core::CompilationUnit& unit,
                     diagnostics::DiagnosticBag& diagnostics) {
     Expander(unit, diagnostics).Run();
+}
+void ExpandGeneratedGenerics(core::CompilationUnit& unit,
+                             core::FunctionDeclaration& function,
+                             diagnostics::DiagnosticBag& diagnostics) {
+    Expander(unit, diagnostics).Resume(function);
+}
+void PrepareBehaviorTypeQueries(core::CompilationUnit& unit,
+                                const core::BehaviorDeclaration& behavior,
+                                const core::FunctionDeclaration& function,
+                                diagnostics::DiagnosticBag& diagnostics) {
+    Expander(unit, diagnostics).PrepareBehaviorQueries(behavior, function);
 }
 void ReportGenericOrigins(const core::CompilationUnit& unit,
                           diagnostics::DiagnosticBag& diagnostics) {

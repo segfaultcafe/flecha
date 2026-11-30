@@ -13,25 +13,6 @@ using Symbols = std::set<const Symbol*>;
 using Code = diagnostics::DiagnosticCode;
 using Kind = core::AstNodeKind;
 
-bool CanCarryBorrow(SemanticType type) {
-    if (type.HasBorrowedLifetime() || type.Kind() == SemanticTypeKind::Function)
-        return true;
-    if (type.Kind() == SemanticTypeKind::Tuple)
-        return std::any_of(type.Elements().begin(), type.Elements().end(),
-                           CanCarryBorrow);
-    if (type.Kind() == SemanticTypeKind::Array ||
-        type.Kind() == SemanticTypeKind::OwnedBuffer)
-        return CanCarryBorrow(*type.Target());
-    if (type.Kind() == SemanticTypeKind::Structure &&
-        type.Structure()->validLayout)
-        return std::any_of(type.Structure()->fields.begin(),
-                           type.Structure()->fields.end(),
-                           [](const StructureField& field) {
-                               return CanCarryBorrow(field.type);
-                           });
-    return false;
-}
-
 bool TracksBorrow(const Symbol* symbol) {
     return symbol != nullptr &&
            (symbol->Kind() == SymbolKind::Parameter ||
@@ -54,6 +35,15 @@ bool IsExclusiveBorrow(SemanticType type) {
                                return IsExclusiveBorrow(field.type);
                            });
     return false;
+}
+
+bool HasErrorType(SemanticType type) {
+    if (type.IsError()) return true;
+    if (type.Kind() == SemanticTypeKind::Tuple)
+        return std::any_of(type.Elements().begin(), type.Elements().end(),
+                           HasErrorType);
+    return type.IsCompound() &&
+           (type.Target() == nullptr || HasErrorType(*type.Target()));
 }
 
 const core::Expression& Unwrap(const core::Expression& expression) {
@@ -106,18 +96,26 @@ bool Overlaps(const Origin& left, const Origin& right) {
 }
 
 using Origins = std::set<Origin>;
-struct Handle final {
-    Origins origins;
-    bool moved = false;
-    bool operator==(const Handle&) const = default;
-};
-using State = std::map<const Symbol*, Handle>;
 struct Value final {
     Origins origins;
     const Symbol* handle = nullptr;
     std::size_t temporary = 0;
     std::vector<Value> elements;
+    Symbols tasks;
+    bool operator==(const Value&) const = default;
 };
+struct Handle final {
+    Origins origins;
+    bool moved = false;
+    Symbols tasks;
+    Origins completionOrigins;
+    bool pendingTask = false;
+    bool joinedTask = false;
+    std::vector<Value> elements;
+    std::vector<Value> completionElements;
+    bool operator==(const Handle&) const = default;
+};
+using State = std::map<const Symbol*, Handle>;
 struct Loan final {
     Value value;
     bool exclusive;
@@ -137,11 +135,32 @@ void AddBorrowSource(Value& destination, const Value& source) {
     destination.elements.clear();
 }
 
+void MergeElements(std::vector<Value>& destination,
+                   const std::vector<Value>& source) {
+    destination.resize(std::max(destination.size(), source.size()));
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        destination[i].origins.insert(source[i].origins.begin(),
+                                      source[i].origins.end());
+        destination[i].tasks.insert(source[i].tasks.begin(),
+                                    source[i].tasks.end());
+        // Element handles are temporary expression identities, not bindings.
+        destination[i].handle = nullptr;
+        destination[i].temporary = 0;
+        MergeElements(destination[i].elements, source[i].elements);
+    }
+}
+
 void Merge(State& destination, const State& source) {
     for (const auto& [symbol, handle] : source) {
         Handle& target = destination[symbol];
         target.origins.insert(handle.origins.begin(), handle.origins.end());
         target.moved = target.moved || handle.moved;
+        target.tasks.insert(handle.tasks.begin(), handle.tasks.end());
+        target.completionOrigins.insert(handle.completionOrigins.begin(), handle.completionOrigins.end());
+        target.pendingTask = target.pendingTask || handle.pendingTask;
+        target.joinedTask = target.joinedTask || handle.joinedTask;
+        MergeElements(target.elements, handle.elements);
+        MergeElements(target.completionElements, handle.completionElements);
     }
 }
 
@@ -158,6 +177,15 @@ class BorrowChecker final {
           _defs(graph.nodes.size()) {}
 
     void Analyze(const core::FunctionDeclaration& function) {
+        const Symbol* declared = _model.DeclaredSymbol(function);
+        if (declared != nullptr && declared->Kind() == SymbolKind::Function)
+            _function = static_cast<const FunctionSymbol*>(declared);
+        if (_function != nullptr &&
+            (HasErrorType(_function->ReturnType()) ||
+             std::any_of(_function->ParameterTypes().begin(),
+                         _function->ParameterTypes().end(), HasErrorType)))
+            return;
+
         State seed;
         for (const std::unique_ptr<core::Parameter>& parameter :
              function.Parameters()) {
@@ -171,9 +199,7 @@ class BorrowChecker final {
                      symbol->Type().Kind() == SemanticTypeKind::Function ||
                          IsExclusiveBorrow(symbol->Type())});
         }
-        const Symbol* declared = _model.DeclaredSymbol(function);
-        if (declared != nullptr && declared->Kind() == SymbolKind::Function) {
-            _function = static_cast<const FunctionSymbol*>(declared);
+        if (_function != nullptr) {
             for (const std::size_t source : _function->BorrowSourceIndices()) {
                 if (source >= function.Parameters().size()) continue;
                 if (const Symbol* parameter =
@@ -325,6 +351,17 @@ class BorrowChecker final {
                 CollectUses(assignment.Value(), uses);
                 break;
             }
+            case Kind::TryExpression:
+                CollectUses(static_cast<const core::TryExpression&>(expression)
+                                .Operand(),
+                            uses);
+                break;
+            case Kind::AwaitExpression:
+                CollectUses(static_cast<const core::AwaitExpression&>(expression).Operand(), uses);
+                break;
+            case Kind::SpawnExpression:
+                CollectUses(static_cast<const core::SpawnExpression&>(expression).Operand(), uses);
+                break;
             case Kind::CallExpression: {
                 const auto& call =
                     static_cast<const core::CallExpression&>(expression);
@@ -428,12 +465,28 @@ class BorrowChecker final {
         // Registered captures remain live until the lexical scope is exited,
         // even if the original handle has no later source-level uses.
         for (const auto& [symbol, handle] : state)
-            if (_graph.deferredCaptures.contains(symbol))
+            if (_graph.deferredCaptures.contains(symbol) || handle.pendingTask)
                 _active.insert(symbol);
         _temporaries.clear();
+        _reservations.clear();
         _pinned.clear();
         _nextTemporary = 1;
         const FlowNode& node = _graph.nodes[id];
+        _asyncSuccess = node.asyncSuccess;
+        if (node.propagationReturn && node.evaluation) {
+            // Replay precisely the evaluated prefix on this return edge. The
+            // compiler-local sentinel stops parent transfers/registrations;
+            // generated code uses an ordinary branch and return.
+            _propagationFailure = node.propagationReturn;
+            try {
+                (void)Evaluate(*node.evaluation);
+            } catch (const PropagationExit&) {
+            }
+            _propagationFailure = nullptr;
+            _spawnCaptures = nullptr;
+            _spawnCall = nullptr;
+            return;
+        }
         if (node.declaration != nullptr) {
             const Symbol* symbol = _model.DeclaredSymbol(*node.declaration);
             // A backward jump can execute a declaration again while another
@@ -457,16 +510,23 @@ class BorrowChecker final {
         }
         if (node.destructure != nullptr) {
             Value value = Evaluate(node.destructure->Value());
-            for (std::size_t index = 0;
-                 index < node.destructure->Bindings().size(); ++index) {
-                const auto& binding = node.destructure->Bindings()[index];
-                const Symbol* target = _model.DestructureTarget(*binding);
-                if (TracksBorrow(target) && index < value.elements.size())
-                    Store(target, std::move(value.elements[index]),
-                          binding->Range());
-                else if (target != nullptr)
-                    CheckAccess({{{target, {}}}, nullptr, 0}, true,
-                                binding->Range());
+            if (const auto* checked =
+                    _model.CheckedResultFor(*node.destructure)) {
+                if (node.asyncSuccess && TracksBorrow(checked->value))
+                    Store(checked->value, std::move(value),
+                          node.destructure->Range());
+            } else {
+                for (std::size_t index = 0;
+                     index < node.destructure->Bindings().size(); ++index) {
+                    const auto& binding = node.destructure->Bindings()[index];
+                    const Symbol* target = _model.DestructureTarget(*binding);
+                    if (TracksBorrow(target) && index < value.elements.size())
+                        Store(target, std::move(value.elements[index]),
+                              binding->Range());
+                    else if (target != nullptr)
+                        CheckAccess({{{target, {}}}, nullptr, 0}, true,
+                                    binding->Range());
+                }
             }
         }
         if (node.deferRegistration != nullptr) {
@@ -492,7 +552,8 @@ class BorrowChecker final {
                 const auto& call =
                     static_cast<const core::MemberCallExpression&>(deferred);
                 const FunctionSymbol* method = _model.MethodFor(call);
-                if (method != nullptr && method->HasReceiver())
+                if (method != nullptr && method->HasReceiver() &&
+                    !_model.IsQualifiedInterfaceProviderCall(call))
                     operands.push_back(&call.Receiver());
                 for (const core::Expression* argument :
                      _model.ArgumentsFor(call))
@@ -526,6 +587,20 @@ class BorrowChecker final {
             Value value = Evaluate(*node.evaluation);
             if (node.borrowReturn != nullptr)
                 ValidateReturn(value, node.evaluation->Range());
+        }
+        for (const auto& exit : _graph.taskScopeExits) {
+            if (exit.source != id || exit.kind != TaskScopeExitKind::Join)
+                continue;
+            for (const auto& [symbol, handle] : state) {
+                const auto scope = _graph.symbolScopes.find(symbol);
+                if (handle.pendingTask && scope != _graph.symbolScopes.end() &&
+                    std::ranges::find(exit.scopes, scope->second) !=
+                        exit.scopes.end())
+                    Report(Code::InvalidAsync, symbol->DeclarationRange(),
+                           "child execution failure could go unobserved; "
+                           "explicitly await the child before normal scope "
+                           "exit and check its error or use .await?");
+            }
         }
     }
 
@@ -725,8 +800,12 @@ class BorrowChecker final {
                            "reference would outlive or overwrite its parent "
                            "reborrow");
         }
+        for (const Symbol* task : value.tasks)
+            if (!Outlives(task, destination))
+                Report(Code::ReferenceEscape, range,
+                       "task handle cannot escape the lexical block that owns its child");
         if (value.handle != nullptr &&
-            IsExclusiveBorrow(value.handle->Type())) {
+            (IsExclusiveBorrow(value.handle->Type()) || value.handle->Type().Kind() == SemanticTypeKind::Task)) {
             CheckHandleChange(value.handle, range);
             CheckAccess(value, true, range);
             if (value.handle->Type().IsConst())
@@ -736,7 +815,8 @@ class BorrowChecker final {
             (*_state)[value.handle] = {{}, true};
         }
         RemoveTemporary(value.temporary);
-        (*_state)[destination] = {std::move(value.origins), false};
+        (*_state)[destination] = {std::move(value.origins), false, std::move(value.tasks)};
+        MergeElements((*_state)[destination].elements, value.elements);
         _active.insert(destination);
     }
 
@@ -759,6 +839,19 @@ class BorrowChecker final {
         }
         value.origins = std::move(origins);
         return value;
+    }
+
+    bool ProjectsCheckedReference(const core::Expression& expression) const {
+        const core::Expression& inner = Unwrap(expression);
+        if (inner.Kind() != Kind::MemberAccessExpression) return false;
+        const auto& field =
+            static_cast<const core::MemberAccessExpression&>(inner);
+        if (field.Access() == TokenType::Arrow &&
+            _model.TypeOf(field.Receiver()).Kind() ==
+                SemanticTypeKind::Reference)
+            return true;
+        return field.Access() == TokenType::Dot &&
+               ProjectsCheckedReference(field.Receiver());
     }
 
     Value Place(const core::Expression& expression) {
@@ -937,8 +1030,98 @@ class BorrowChecker final {
         return result;
     }
 
-    Value Evaluate(const core::Expression& expression) {
+    void CaptureSpawnArgument(const core::Expression& call, const Value& value,
+                              SemanticType parameterType) {
+        // Only the spawned call retains loans; calls nested in its arguments
+        // still release their temporary loans when they return.
+        if (!_spawnCaptures || _spawnCall != &call ||
+            !CanCarryBorrow(parameterType))
+            return;
+        for (Origin origin : value.origins) {
+            origin.exclusive =
+                origin.exclusive || IsExclusiveBorrow(parameterType);
+            _spawnCaptures->insert(std::move(origin));
+        }
+    }
+
+    Value Evaluate(const core::Expression& expression,
+                   bool applyImplicitConversion = true) {
+        // Semantic analysis deliberately keeps walking a function after a
+        // declaration error so that the editor can receive useful follow-up
+        // diagnostics.  Such expressions have no sound borrow semantics: an
+        // unknown field or result type, for example, leaves a unary borrow
+        // typed as Error rather than Reference.  Do not apply reference-only
+        // invariants to that recovery model.
+        if (HasErrorType(_model.TypeOf(expression))) return {};
+        const SemanticType implicit =
+            _model.ImplicitInterfaceConversionFor(expression);
+        if (applyImplicitConversion && !implicit.IsError())
+            return Borrow(Evaluate(expression, false),
+                          !implicit.Target()->IsConst(), expression.Range());
         switch (expression.Kind()) {
+            case Kind::TryExpression: {
+                const auto& attempt =
+                    static_cast<const core::TryExpression&>(expression);
+                Value result = Evaluate(attempt.Operand());
+                if (_propagationFailure == &attempt) throw PropagationExit{};
+                if (_model.TypeOf(attempt.Operand()).Kind() !=
+                    SemanticTypeKind::Tuple)
+                    return {};
+                if (result.elements.empty()) return {};
+                result.elements.pop_back();
+                if (result.elements.size() == 1) return result.elements.front();
+                return result;
+            }
+            case Kind::SpawnExpression: {
+                const auto& spawn = static_cast<const core::SpawnExpression&>(expression);
+                const Symbol* task = _model.TaskFor(spawn);
+                if (!task) return {};
+                if (_state->contains(task))
+                    Report(Code::InvalidAsync, expression.Range(),
+                           "repeating a child-creation site within one lexical scope activation is not supported yet");
+                Origins captures;
+                Origins* previous = _spawnCaptures;
+                const core::Expression* previousCall = _spawnCall;
+                _spawnCaptures = &captures;
+                _spawnCall = &Unwrap(spawn.Operand());
+                Value completion = Evaluate(spawn.Operand());
+                _spawnCaptures = previous;
+                _spawnCall = previousCall;
+                if (!_asyncSuccess) {
+                    RemoveTemporary(completion.temporary);
+                    return {};
+                }
+                Handle child;
+                child.origins = std::move(captures);
+                child.completionOrigins = std::move(completion.origins);
+                MergeElements(child.completionElements, completion.elements);
+                child.pendingTask = true;
+                (*_state)[task] = std::move(child);
+                _active.insert(task);
+                RemoveTemporary(completion.temporary);
+                Value result;
+                result.tasks.insert(task);
+                return result;
+            }
+            case Kind::AwaitExpression: {
+                const auto& await = static_cast<const core::AwaitExpression&>(expression);
+                Value operand = Evaluate(await.Operand());
+                if (_model.TypeOf(await.Operand()).Kind() != SemanticTypeKind::Task)
+                    return operand;
+                Value result;
+                for (const Symbol* task : operand.tasks) {
+                    Handle& child = (*_state)[task];
+                    if (child.joinedTask)
+                        Report(Code::MovedReference, expression.Range(),
+                               "task result may already have been consumed by a previous join");
+                    result.origins.insert(child.completionOrigins.begin(), child.completionOrigins.end());
+                    MergeElements(result.elements, child.completionElements);
+                    child.origins.clear();
+                    child.pendingTask = false;
+                    child.joinedTask = true;
+                }
+                return result;
+            }
             case Kind::BuildExpression:
                 return EvaluateBuild(
                     static_cast<const core::BuildExpression&>(expression));
@@ -1073,7 +1256,7 @@ class BorrowChecker final {
                 const Symbol* symbol = Named(expression);
                 if (TracksBorrow(symbol)) {
                     const Handle& handle = (*_state)[symbol];
-                    if (handle.moved && symbol->Type().HasBorrowedLifetime())
+                    if (handle.moved && (symbol->Type().HasBorrowedLifetime() || symbol->Type().Kind() == SemanticTypeKind::Task))
                         Report(Code::MovedReference, expression.Range(),
                                "use of possibly moved reference '" +
                                    symbol->Name() + "'");
@@ -1082,7 +1265,8 @@ class BorrowChecker final {
                             {{{symbol, {}}}, symbol, 0},
                             _model.TransferOf(expression) == TransferKind::Move,
                             expression.Range());
-                    return {handle.origins, symbol, 0};
+                    return {handle.origins, symbol, 0, handle.elements,
+                            handle.tasks};
                 }
                 if (symbol != nullptr && symbol->Kind() != SymbolKind::Function)
                     CheckAccess(
@@ -1190,6 +1374,9 @@ class BorrowChecker final {
                 const auto arguments = _model.ArgumentsFor(call);
                 for (std::size_t index = 0; index < arguments.size(); ++index) {
                     Value value = Evaluate(*arguments[index]);
+                    if (signature && index < signature->parameters.size())
+                        CaptureSpawnArgument(expression, value,
+                                             signature->parameters[index]);
                     const bool destroys =
                         signature != nullptr &&
                         ((index == 0 && effective != nullptr &&
@@ -1261,6 +1448,30 @@ class BorrowChecker final {
                                       expression.Range());
                     return Evaluate(cast.Value());
                 }
+                if (resultType.Kind() == SemanticTypeKind::Reference &&
+                    resultType.Target()->Kind() ==
+                        SemanticTypeKind::Interface) {
+                    if (valueType.Kind() == SemanticTypeKind::Structure ||
+                        valueType.Kind() == SemanticTypeKind::Enum)
+                        return Borrow(Place(cast.Value()),
+                                      !resultType.Target()->IsConst(),
+                                      expression.Range());
+                    const core::Expression& source = Unwrap(cast.Value());
+                    const Symbol* symbol = Named(source);
+                    if (TracksBorrow(symbol)) {
+                        const Handle& handle = (*_state)[symbol];
+                        if (handle.moved)
+                            Report(Code::MovedReference, source.Range(),
+                                   "use of possibly moved reference '" +
+                                       symbol->Name() + "'");
+                        return Borrow({handle.origins, symbol, 0},
+                                      !resultType.Target()->IsConst(),
+                                      expression.Range());
+                    }
+                    return Borrow(Evaluate(cast.Value()),
+                                  !resultType.Target()->IsConst(),
+                                  expression.Range());
+                }
                 (void)Evaluate(cast.Value());
                 return {};
             }
@@ -1283,16 +1494,26 @@ class BorrowChecker final {
                     Value borrowSource;
                     Value mutableReceiver;
                     bool hasMutableReceiver = false;
-                    if (method->HasReceiver()) {
+                    const bool qualified =
+                        _model.IsQualifiedInterfaceProviderCall(call);
+                    if (method->HasReceiver() && !qualified) {
                         const auto receiverType = method->ParameterTypes()[0];
                         const bool owningReceiver =
                             receiverType.Kind() ==
                                 SemanticTypeKind::Structure ||
                             receiverType.Kind() == SemanticTypeKind::Enum;
-                        Value value =
-                            owningReceiver || call.Access() == TokenType::Arrow
-                                ? Evaluate(call.Receiver())
-                                : Place(call.Receiver());
+                        const bool projectedReferenceReceiver =
+                            call.Access() == TokenType::Arrow &&
+                            _model.TypeOf(call.Receiver()).Kind() ==
+                                SemanticTypeKind::Reference &&
+                            ProjectsCheckedReference(call.Receiver());
+                        const bool placeReceiver =
+                            !owningReceiver &&
+                            (call.Access() != TokenType::Arrow ||
+                             projectedReferenceReceiver);
+                        Value value = placeReceiver ? Place(call.Receiver())
+                                                    : Evaluate(call.Receiver());
+                        CaptureSpawnArgument(expression, value, receiverType);
                         if (std::find(method->BorrowSourceIndices().begin(),
                                       method->BorrowSourceIndices().end(),
                                       0) != method->BorrowSourceIndices().end())
@@ -1316,7 +1537,8 @@ class BorrowChecker final {
                             }
                         }
                     }
-                    const std::size_t offset = method->HasReceiver() ? 1 : 0;
+                    const std::size_t offset =
+                        method->HasReceiver() && !qualified ? 1 : 0;
                     const auto arguments = _model.ArgumentsFor(call);
                     for (std::size_t i = 0; i < arguments.size(); ++i) {
                         Value value = Evaluate(*arguments[i]);
@@ -1328,9 +1550,15 @@ class BorrowChecker final {
                         if (std::find(method->BorrowSourceIndices().begin(),
                                       method->BorrowSourceIndices().end(),
                                       parameter) !=
-                            method->BorrowSourceIndices().end())
+                                method->BorrowSourceIndices().end() ||
+                            (method->BorrowsVariadicPack() &&
+                             parameter >= method->ParameterTypes().size()))
                             AddBorrowSource(borrowSource, value);
-                        const auto type = method->ParameterTypes()[parameter];
+                        const auto type =
+                            parameter < method->ParameterTypes().size()
+                                ? method->ParameterTypes()[parameter]
+                                : _model.TypeOf(*arguments[i]);
+                        CaptureSpawnArgument(expression, value, type);
                         if (type.HasBorrowedLifetime())
                             (void)Borrow(std::move(value),
                                          IsExclusiveBorrow(type),
@@ -1343,7 +1571,8 @@ class BorrowChecker final {
                     }
                     _temporaries = previousLoans;
                     if (CanCarryBorrow(method->ReturnType()) &&
-                        !method->BorrowSourceIndices().empty()) {
+                        (!method->BorrowSourceIndices().empty() ||
+                         method->BorrowsVariadicPack())) {
                         std::size_t resultIndex = 0;
                         return BorrowResult(method->ReturnType(), borrowSource,
                                             expression.Range(), method,
@@ -1355,6 +1584,40 @@ class BorrowChecker final {
                 }
                 const SemanticType receiverType =
                     _model.TypeOf(call.Receiver());
+                const bool owningSliceReference =
+                    receiverType.Kind() == SemanticTypeKind::Reference &&
+                    receiverType.Target()->Kind() ==
+                        SemanticTypeKind::OwnedSlice;
+                if ((receiverType.Kind() == SemanticTypeKind::OwnedSlice ||
+                     owningSliceReference) &&
+                    (call.Member() == "append" || call.Member() == "clear" ||
+                     call.Member() == "capacity")) {
+                    if (call.Member() == "capacity") {
+                        Value receiver = Evaluate(call.Receiver());
+                        if (owningSliceReference)
+                            CheckAccess(receiver, false,
+                                        call.Receiver().Range());
+                        for (const auto& argument : call.Arguments())
+                            (void)Evaluate(*argument);
+                        return {};
+                    }
+                    Value receiver = owningSliceReference
+                                         ? Evaluate(call.Receiver())
+                                         : Place(call.Receiver());
+                    CheckAccess(receiver, true, call.Receiver().Range());
+                    _reservations.push_back(receiver);
+                    for (const auto& argument : call.Arguments()) {
+                        if (call.Member() == "append" &&
+                            _model.ConditionallyTransfersAppend(call)) {
+                            Value source = Place(*argument);
+                            CheckAccess(source, true, argument->Range());
+                        } else {
+                            (void)Evaluate(*argument);
+                        }
+                    }
+                    _reservations.pop_back();
+                    return {};
+                }
                 if (_model.TypeOf(expression).Kind() ==
                         SemanticTypeKind::StringView &&
                     (call.Member() == "view" || call.Member() == "substr")) {
@@ -1404,9 +1667,14 @@ class BorrowChecker final {
         }
     }
 
+    struct PropagationExit {};
+    const core::TryExpression* _propagationFailure = nullptr;
+    bool _asyncSuccess = true;
     const SemanticModel& _model;
     diagnostics::DiagnosticBag& _diagnostics;
     const ControlFlowGraph& _graph;
+    Origins* _spawnCaptures = nullptr;
+    const core::Expression* _spawnCall = nullptr;
     std::vector<Symbols> _live, _uses, _defs;
     State* _state = nullptr;
     Symbols _active, _pinned;

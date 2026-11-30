@@ -6,6 +6,16 @@
 
 #define FLECHA_RUNTIME_ABI_VERSION 1
 
+#if defined(__cplusplus)
+#define FLECHA_RUNTIME_NORETURN [[noreturn]]
+#elif defined(_MSC_VER)
+#define FLECHA_RUNTIME_NORETURN __declspec(noreturn)
+#elif defined(__GNUC__) || defined(__clang__)
+#define FLECHA_RUNTIME_NORETURN __attribute__((noreturn))
+#else
+#define FLECHA_RUNTIME_NORETURN
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -169,6 +179,28 @@ typedef enum FlechaRuntimeNetworkStatus {
     FLECHA_RUNTIME_NETWORK_MESSAGE_TOO_LARGE = 16,
 } FlechaRuntimeNetworkStatus;
 
+// Versioned compiler/runtime boundary for the initial single-threaded async
+// entry point. Generated frame callbacks receive opaque frame/context/resource
+// pointers; no C++ type or implementation layout crosses this ABI.
+typedef uint32_t (*FlechaRuntimeAsyncPoll)(void* frame,
+                                           const void* poll_context);
+typedef void (*FlechaRuntimeAsyncDestroy)(void* frame);
+typedef void (*FlechaRuntimeAsyncTake)(void* frame, void* destination);
+typedef void (*FlechaRuntimeAsyncInitialize)(void* frame, void* arguments,
+                                             void* memory_resource);
+typedef enum FlechaRuntimeAsyncEntryStatus {
+    FLECHA_RUNTIME_ASYNC_ROOT_ALLOCATION_FAILED = 70,
+    FLECHA_RUNTIME_ASYNC_ROOT_EXECUTION_FAILED = 71,
+} FlechaRuntimeAsyncEntryStatus;
+
+// Drives a parameterless generated async main on one executor thread. Ready
+// returns the Flecha i32 result, or zero for void. Root allocation/execution
+// failure is reported to stderr and returns a nonzero process status.
+int32_t flecha_runtime_v1_async_main_run(
+    size_t frame_size, size_t frame_alignment, FlechaRuntimeAsyncPoll poll,
+    FlechaRuntimeAsyncDestroy destroy, FlechaRuntimeAsyncTake take,
+    FlechaRuntimeAsyncInitialize initialize, uint8_t returns_i32);
+
 // Allocates zeroed aligned storage; returns null on failure. Free accepts null.
 // Only pointers returned by this allocator may be released. The compiler tears
 // down the object before releasing storage.
@@ -179,10 +211,23 @@ void flecha_runtime_v1_allocation_failure(void);
 // Reports an unrecoverable Flecha failure. The source strings are borrowed for
 // the duration of the call. This function prints the source location, a native
 // stack trace, and registers where the host exposes them, then raises SIGABRT.
-void flecha_runtime_v1_crash(const char* message, size_t message_length,
-                             const char* file, size_t file_length,
-                             const char* function, size_t function_length,
-                             uint32_t line, uint32_t column);
+FLECHA_RUNTIME_NORETURN void flecha_runtime_v1_crash(
+    const char* message, size_t message_length, const char* file,
+    size_t file_length, const char* function, size_t function_length,
+    uint32_t line, uint32_t column);
+// Reports a compiler-generated indexing failure through the same structured
+// crash path. index_is_signed controls whether the i64 bit pattern is rendered
+// as a signed or unsigned source-language value.
+FLECHA_RUNTIME_NORETURN void flecha_runtime_v1_bounds_error(
+    int64_t index, uint8_t index_is_signed, size_t length, const char* file,
+    size_t file_length, const char* function, size_t function_length,
+    uint32_t line, uint32_t column);
+// Reports invalid half-open slice bounds (start:end) through the structured
+// crash path.
+FLECHA_RUNTIME_NORETURN void flecha_runtime_v1_slice_bounds_error(
+    size_t start, size_t end, size_t length, const char* file,
+    size_t file_length, const char* function, size_t function_length,
+    uint32_t line, uint32_t column);
 // Allocates count zeroed elements, checking multiplication before allocation.
 // Zero count and zero-sized elements still return a releasable allocation on
 // success. Failure returns null and does not allocate storage.

@@ -1,6 +1,6 @@
 # Time
 
-The exact v0.3 declarations and focused tests are indexed in the
+The current declarations and focused tests are indexed in the
 [standard-library reference](standard_library.md#std-time-duration).
 
 Flecha separates amounts of time, monotonic observations, and wall-clock
@@ -24,6 +24,7 @@ The public implementation lives under `std/src/time`:
 ```text
 std/src/time/duration.fl       Duration and all duration arithmetic
 std/src/time/clock.fl          Instant, Timestamp, clock queries, and sleep
+std/src/time/civil.fl          civil UTC conversion and RFC 3339 interchange
 std/src/time/errors.fl         stable time-domain errors
 std/src/time/runtime.fl        private declarations of the native ABI
 std/src/time/*_test.fl         Flecha contract tests
@@ -33,8 +34,9 @@ std/src/time/*_test.fl         Flecha contract tests
 arithmetic in Flecha and enters unsafe code only to query a clock or block the
 current thread. Native host integration lives in `src/runtime/time.cpp`, with
 declarations added to `src/include/runtime/runtime_abi.h` and the runtime build.
-`std/src/std.fl` imports `duration`, `clock`, and `errors as time_errors` so the
-installed standard-library package discovers and checks the complete surface.
+`std/src/std.fl` imports `duration`, `clock`, `civil`, and
+`errors as time_errors` so the installed standard-library package discovers
+and checks the complete surface.
 
 There is no public platform module, tick type, clock frequency, or native
 handle. Platform units are converted to normalized seconds and nanoseconds
@@ -178,6 +180,69 @@ reports `TimeError.ClockUnavailable` when the host query fails and
 `fromUnixParts` rejects a nanosecond component outside the normalized range.
 Timestamp arithmetic is checked and never consults the current wall clock.
 
+## Civil UTC and RFC 3339
+
+Import `lib::std::time::civil` for host-independent calendar conversion and
+portable timestamp interchange. `CivilDate` and `UtcDateTime` use private
+representations and validated constructors. Their supported proleptic-
+Gregorian range is year 0000 through 9999 using astronomical year numbering.
+Month lengths follow Gregorian leap-year rules: years divisible by four are
+leap years except centuries not divisible by 400. Calendar calculations are
+implemented in Flecha and never consult host calendars, time zones, locales,
+or daylight-saving rules.
+
+```flecha
+(CivilDate, error) CivilDate::fromParts(i32 year, u8 month, u8 day);
+i32 CivilDate::year(&const self);
+u8 CivilDate::month(&const self);
+u8 CivilDate::day(&const self);
+
+(UtcDateTime, error) UtcDateTime::fromParts(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanosecond = 0,
+);
+(UtcDateTime, error) UtcDateTime::fromTimestamp(Timestamp value);
+CivilDate UtcDateTime::date(&const self);
+u8 UtcDateTime::hour(&const self);
+u8 UtcDateTime::minute(&const self);
+u8 UtcDateTime::second(&const self);
+u32 UtcDateTime::nanosecond(&const self);
+(Timestamp, error) UtcDateTime::toTimestamp(&const self);
+```
+
+Civil conversion uses normalized floor-style Unix seconds, so dates before
+1970 round-trip correctly. The supported endpoints are
+`0000-01-01T00:00:00Z` and
+`9999-12-31T23:59:59.999999999Z`. Converting a timestamp outside that range
+reports `TimeError.TimestampOutOfRange`. Constructors report
+`TimeError.InvalidDate`, `InvalidTime`, or `InvalidNanoseconds`; second 60 is
+rejected because Flecha Unix timestamps do not represent leap seconds.
+
+```flecha
+export (Timestamp, error) parse_rfc3339(stringv value);
+export (string, error) format_rfc3339(Timestamp value);
+```
+
+Parsing consumes the complete input and accepts the strict form
+`YYYY-MM-DDTHH:MM:SS[.1-9DIGIT](Z|+HH:MM|-HH:MM)`. Uppercase `T` and `Z` are
+required. Numeric offsets permit hours 00 through 23 and minutes 00 through
+59, then normalize to UTC; normalization outside the supported civil range is
+rejected. Invalid separators, field widths, dates, times, offsets, excess
+fractional precision, trailing input, and leap seconds return typed errors.
+Parsing does not allocate.
+
+Formatting always emits canonical UTC with `Z`. Whole seconds have no decimal
+point. Nonzero nanoseconds emit exactly the digits needed to preserve their
+value, including leading fractional zeroes but excluding unnecessary trailing
+zeroes. Formatting allocates only the returned owning string and reports
+`AllocationError.OutOfMemory`; conversion and validation occur before that
+allocation.
+
 ## Blocking sleep
 
 `sleep` belongs to `std::time::clock` because it is the only initial blocking
@@ -207,6 +272,11 @@ The time modules expose one stable family:
 
 ```flecha
 export error TimeError {
+    InvalidDate,
+    InvalidTime,
+    InvalidFormat,
+    InvalidOffset,
+
     // A seconds-plus-nanoseconds value is not normalized.
     InvalidNanoseconds,
 
@@ -233,8 +303,9 @@ export error TimeError {
 }
 ```
 
-Clock and sleep APIs perform no allocation. They therefore never return an
-allocation error.
+Clock, sleep, civil construction, conversion, and RFC 3339 parsing perform no
+allocation. Canonical RFC 3339 formatting allocates only its returned string
+and may report `AllocationError.OutOfMemory`.
 
 ## Runtime ABI
 
@@ -293,12 +364,17 @@ not mutate the process wall clock or transfer ownership of any resource.
 
 ## Delivery order
 
-Time is delivered as three independently reviewable changes:
+The original time runtime was delivered as three independently reviewable
+changes:
 
 1. `duration.fl`, its error variants, and pure Flecha boundary tests;
 2. `Instant`, `Timestamp`, the two runtime clock queries, and native plus
    end-to-end clock tests; and
 3. blocking `sleep`, host interruption and range handling, and timing tests.
+
+The v0.4 civil UTC and RFC 3339 layer is a fourth, host-independent change. It
+builds on `Timestamp` without adding a runtime ABI or platform calendar
+dependency.
 
 The clock change does not need sleep, and duration does not need any runtime
 symbol. This keeps portable arithmetic review separate from platform behavior.
@@ -321,6 +397,11 @@ return successfully before its requested monotonic interval, and all new
 symbols link from an installed or relocated release package. Sleep tests use a
 generous upper timeout only to detect hangs; scheduler delay is not a contract
 failure.
+
+Civil tests cover Gregorian century rules, Unix epoch and pre-epoch vectors,
+the supported year endpoints, timestamp round trips, canonical fractional
+formatting, numeric-offset normalization, malformed complete-input rejection,
+and allocation failure during owning-string formatting.
 
 Secure randomness and deterministic generation now follow this gate through
 the contracts in [`random.md`](random.md). Child-process creation, exit status,

@@ -57,8 +57,15 @@
       "example": "std/src/encoding/base64_test.fl"
     },
     {
+      "name": "std::encoding::base64url",
+      "summary": "Strict padded and unpadded Base64url encoding",
+      "contract": "Owning results allocate; padded and unpadded spellings are explicit and strict; output is deterministic across platforms.",
+      "reference": "docs/encoding.md#base64url",
+      "example": "std/src/encoding/base64url_test.fl"
+    },
+    {
       "name": "std::encoding::binary",
-      "summary": "Endian primitives, bounded readers/writers, and varints",
+      "summary": "Endian primitives, bounded readers/writers, and unsigned or ZigZag signed varints",
       "contract": "Explicitly bounded and endian-stable; growable buffers may allocate; malformed/truncated input returns typed errors without overread.",
       "reference": "docs/encoding.md#binary",
       "example": "std/src/encoding/binary_reader_test.fl"
@@ -71,11 +78,18 @@
       "example": "std/src/encoding/hex_test.fl"
     },
     {
+      "name": "std::encoding::percent",
+      "summary": "Strict RFC 3986 percent encoding",
+      "contract": "Treats input as bytes, allocates owning results, emits uppercase escapes, and validates complete escapes before allocation.",
+      "reference": "docs/encoding.md#percent-encoding",
+      "example": "std/src/encoding/percent_test.fl"
+    },
+    {
       "name": "std::fmt",
       "summary": "Typed formatting and console output facade",
       "contract": "String formatting allocates and returns errors; console writes are blocking host I/O and preserve argument order.",
       "reference": "docs/formatting.md",
-      "example": "std/src/fmt_test.fl"
+      "example": "std/src/fmt/fmt_test.fl"
     },
     {
       "name": "std::hashing::hashing",
@@ -89,49 +103,49 @@
       "summary": "Buffered reader and writer adapters",
       "contract": "Owns internal buffers, may allocate, and inherits blocking and error behavior from the wrapped stream.",
       "reference": "docs/filesystem.md#buffered-streams",
-      "example": "std/src/io/buffered_test.fl"
+      "example": "std/src/io/buffered/buffered_test.fl"
     },
     {
       "name": "std::io::errors",
       "summary": "Portable I/O error family",
       "contract": "Normalizes host failures into stable variants while preserving platform-dependent operation availability.",
       "reference": "docs/filesystem.md",
-      "example": "std/src/io/file_test.fl"
+      "example": "std/src/io/file/file_test.fl"
     },
     {
       "name": "std::io::file",
       "summary": "Files, directories, and temporary resources",
       "contract": "Owns native handles, blocks on host I/O, requires explicit close where exposed, and reports portable I/O errors.",
       "reference": "docs/filesystem.md#file-streams",
-      "example": "std/src/io/temporary_file_test.fl"
+      "example": "std/src/io/file/temporary_file_test.fl"
     },
     {
       "name": "std::io::filesystem",
       "summary": "Whole-file and filesystem operations",
       "contract": "Reads allocate owning results; operations block and can vary with host permissions/filesystem semantics; errors are explicit.",
       "reference": "docs/filesystem.md",
-      "example": "std/src/io/filesystem_test.fl"
+      "example": "std/src/io/filesystem/filesystem_test.fl"
     },
     {
       "name": "std::io::path",
       "summary": "Lexical POSIX and Windows path manipulation",
       "contract": "Lexical operations do not touch the filesystem; owning results may allocate; flavor selection makes platform rules explicit.",
       "reference": "docs/path.md",
-      "example": "std/src/io/path_test.fl"
+      "example": "std/src/io/path/path_test.fl"
     },
     {
       "name": "std::io::stdio",
       "summary": "Standard input, output, and error streams",
       "contract": "Borrows written data, may allocate for line reads, blocks on host streams, and returns I/O or parse failures.",
       "reference": "docs/filesystem.md#standard-output-and-error",
-      "example": "std/src/io/stdio_test.fl"
+      "example": "std/src/io/stdio/stdio_test.fl"
     },
     {
       "name": "std::io::stream",
-      "summary": "Reader/writer callable contracts and stream copying",
-      "contract": "Copying uses caller-visible errors and may block according to its endpoints; callables do not own endpoint storage.",
+      "summary": "Readable/writable interfaces, adapters, bounded collection, and stream copying",
+      "contract": "Interface references borrow endpoint storage; adapters preserve borrow lifetimes; bounded collection owns valid partial results; operations may block according to their endpoints.",
       "reference": "docs/filesystem.md#file-streams",
-      "example": "std/src/io/stream_test.fl"
+      "example": "std/src/io/stream/stream_test.fl"
     },
     {
       "name": "std::math::bits",
@@ -317,8 +331,8 @@
     },
     {
       "name": "std::text::ascii",
-      "summary": "ASCII classification and case conversion",
-      "contract": "Pure byte-oriented operations with no allocation, errors, blocking, locale, or platform dependence.",
+      "summary": "ASCII classification, digit conversion, and case conversion",
+      "contract": "Pure byte-oriented operations do not allocate or block; invalid digit conversion reports ParseError.InvalidSyntax.",
       "reference": "docs/text.md",
       "example": "std/src/text/ascii_test.fl"
     },
@@ -338,7 +352,7 @@
     },
     {
       "name": "std::text::utf8",
-      "summary": "UTF-8 validation, decoding, counting, and encoding",
+      "summary": "UTF-8 validation, boundary inspection, forward/reverse decoding, counting, and encoding",
       "contract": "Borrows byte-oriented strings, does not allocate, is deterministic, and reports exact malformed/truncated input errors.",
       "reference": "docs/text.md",
       "example": "std/src/text/utf8_test.fl"
@@ -349,6 +363,13 @@
       "contract": "Clock reads use host state; sleep blocks; elapsed monotonic durations are stable while wall time and precision are platform-dependent.",
       "reference": "docs/time.md",
       "example": "std/src/time/clock_test.fl"
+    },
+    {
+      "name": "std::time::civil",
+      "summary": "Proleptic-Gregorian UTC values and strict RFC 3339 interchange",
+      "contract": "Civil conversion is deterministic and host-independent; parsing does not allocate, while canonical owning text reports allocation failure.",
+      "reference": "docs/time.md#civil-utc-and-rfc-3339",
+      "example": "std/src/time/civil_test.fl"
     },
     {
       "name": "std::time::duration",

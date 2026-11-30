@@ -102,6 +102,9 @@ jobs:
       - name: Validate deterministic performance policy
         run: python3 tools/performance.py self-test
 
+      - name: Validate test selection and result-cache safety
+        run: python3 -m unittest discover -s tools -p 'test_test_*.py'
+
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -143,7 +146,17 @@ jobs:
           -P src/tests/run_hardening_soak.cmake
 
       - name: Run compiler and runtime tests
-        run: ctest --test-dir build-tests --output-on-failure
+        # Always execute the complete integration suite; local result reuse and
+        # changed-file selection must never weaken the merge gate.
+        run: python3 tools/test_runner.py --build-dir build-tests --full --no-cache --jobs 4
+
+      - name: Retain test summary and failure details
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-test-results
+          path: build-tests/test-results/
+          if-no-files-found: ignore
 
       - name: Run Neovim syntax tests
         run: make test-neovim
@@ -286,13 +299,13 @@ jobs:
           ctest --test-dir build-sanitizers --output-on-failure
           -R '^StandardLibraryTests\.SafeHashSet\..*$'
 
-      - name: Run sanitized buffered I/O tests
+      - name: Run sanitized buffered and bounded I/O tests
         env:
           ASAN_OPTIONS: detect_leaks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: >-
           ctest --test-dir build-sanitizers --output-on-failure
-          -R '^(StandardLibraryTests\.BufferedIo\..*|CompilerDiagnostics\.BufferedIo)$'
+          -R '^(StandardLibraryTests\.(BufferedIo\..*|Stream\.read_all_allocation_failure_.*)|CompilerDiagnostics\.BufferedIo)$'
 
       - name: Build and relocate the sanitizer-enabled package
         run: |
@@ -401,6 +414,7 @@ jobs:
             mingw-w64-ucrt-x86_64-clang
             mingw-w64-ucrt-x86_64-cmake
             mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-nsis
             mingw-w64-ucrt-x86_64-llvm
 
       - name: Install LLVM development files (Linux)
@@ -508,6 +522,8 @@ jobs:
           path: |
             build/flecha-*.tar.gz
             build/flecha-*.zip
+            build/flecha-*.deb
+            build/flecha-*-windows-x86_64.exe
           if-no-files-found: error
 
   clean-install-support:
@@ -524,7 +540,9 @@ jobs:
             cmake/release_smoke.cmake
             cmake/toolchain_policy.cmake
             cmake/verify_bundle.cmake
+            cmake/verify_lsp_stdio.cmake
             cmake/verify_toolchain.cmake
+            cmake/verify_vscode.cmake
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
@@ -566,6 +584,7 @@ jobs:
             name: linux-x86_64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: .deb
             compiler_family: Clang
             compiler_major: 18
             xcode_version: ""
@@ -574,6 +593,7 @@ jobs:
             name: windows-x86_64
             suffix: .exe
             archive_suffix: .zip
+            native_suffix: .exe
             compiler_family: Clang
             compiler_major: 23
             xcode_version: ""
@@ -582,6 +602,7 @@ jobs:
             name: macos-x86_64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: ""
             compiler_family: AppleClang
             compiler_major: 17
             xcode_version: "16.4"
@@ -590,6 +611,7 @@ jobs:
             name: macos-arm64
             suffix: ""
             archive_suffix: .tar.gz
+            native_suffix: ""
             compiler_family: AppleClang
             compiler_major: 17
             xcode_version: "16.4"
@@ -706,6 +728,15 @@ jobs:
           "-DEXECUTABLE_SUFFIX=${{ matrix.suffix }}"
           -P test-support/verify_bundle.cmake
 
+      - name: Exercise the bundled language server
+        shell: bash
+        run: >-
+          cmake
+          "-DFLECHA_COMPILER=$FLECHA_BUNDLE/bin/flecha${{ matrix.suffix }}"
+          "-DFLECHA_LSP=$FLECHA_BUNDLE/bin/flecha-lsp${{ matrix.suffix }}"
+          "-DTEST_ROOT=$PWD/clean-install-lsp"
+          -P test-support/verify_lsp_stdio.cmake
+
       - name: Exercise the relocated installation
         shell: bash
         run: |
@@ -731,3 +762,39 @@ jobs:
             package-qualification.log
             clean-install-smoke/qualification-report.txt
           if-no-files-found: warn
+
+      - name: Install Debian package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          packages=(package/flecha-*.deb)
+          test "${#packages[@]}" -eq 1
+          sudo apt-get install -y "./${packages[0]}"
+          echo "FLECHA_NATIVE_BUNDLE=/opt/flecha" >> "$GITHUB_ENV"
+
+      - name: Install Windows package silently
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem package\flecha-*-windows-x86_64.exe)
+          if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
+          $installRoot = Join-Path $PWD 'native-flecha'
+          $process = Start-Process -FilePath $installers[0].FullName -Wait -PassThru `
+            -ArgumentList @('/S', "/D=$installRoot")
+          if ($process.ExitCode -ne 0) { throw "Installer exited with $($process.ExitCode)" }
+          "FLECHA_NATIVE_BUNDLE=$installRoot" | Out-File $env:GITHUB_ENV -Append
+
+      - name: Verify native package and language server
+        if: matrix.native_suffix != ''
+        shell: bash
+        run: |
+          cmake \
+            "-DINSTALL_ROOT=$FLECHA_NATIVE_BUNDLE" \
+            "-DEXECUTABLE_SUFFIX=${{ matrix.suffix }}" \
+            -P test-support/verify_bundle.cmake
+          cmake \
+            "-DFLECHA_COMPILER=$FLECHA_NATIVE_BUNDLE/bin/flecha${{ matrix.suffix }}" \
+            "-DFLECHA_LSP=$FLECHA_NATIVE_BUNDLE/bin/flecha-lsp${{ matrix.suffix }}" \
+            "-DTEST_ROOT=$PWD/native-install-lsp" \
+            -P test-support/verify_lsp_stdio.cmake

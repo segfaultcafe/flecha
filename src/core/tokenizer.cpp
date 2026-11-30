@@ -32,17 +32,28 @@ const KeywordMap KEYWORDS = {
     {"enum", TokenType::Enum},
     {"typeset", TokenType::TypeSet},
     {"decoration", TokenType::Decoration},
+    {"behavior", TokenType::Behavior},
     {"structure", TokenType::Structure},
+    {"interface", TokenType::Interface},
     {"private", TokenType::Private},
+    {"protected", TokenType::Protected},
     {"override", TokenType::Override},
+    {"virtual", TokenType::Virtual},
+    {"default", TokenType::Default},
+    {"final", TokenType::Final},
     {"build", TokenType::Build},
     {"func", TokenType::Func},
     {"once", TokenType::Once},
     {"unsafe", TokenType::Unsafe},
+    {"async", TokenType::Async},
+    {"shoot", TokenType::Shoot},
+    {"try", TokenType::Try},
+    {"peek", TokenType::Peek},
     {"export", TokenType::Export},
     {"quiver", TokenType::Quiver},
     {"extern", TokenType::Extern},
     {"inline", TokenType::Inline},
+    {"noinline", TokenType::NoInline},
     {"comptime", TokenType::Comptime},
     {"return", TokenType::Return},
     {"defer", TokenType::Defer},
@@ -311,6 +322,8 @@ Token Tokenizer::NextToken() {
     };
 
     switch (character) {
+        case '?':
+            return makeToken(TokenType::Question);
         case ';':
             return makeToken(TokenType::SemiColon);
         case ',':

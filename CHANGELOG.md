@@ -2,6 +2,140 @@
 
 ## Unreleased
 
+## 0.4.0 - 2026-11-29
+
+Flecha 0.4.0 adds typed behavior derivation, signature-only interfaces,
+scoped single-threaded async execution, a bundled language server, broader
+standard-library foundations, and native package distribution. See the
+[release and upgrade notes](docs/release_0_4_0.md) for installation, migration,
+supported targets, and known limitations.
+
+### Fixed
+
+- Raw-storage extraction retains destructible values until ownership is
+  transferred, preventing removed strings from leaking in owning collections.
+- Analyzer and LSP semantic tokens distinguish implicit `build` receivers from
+  ordinary local variables, including receivers in nested build expressions.
+
+### Changed
+
+- Windows v0.4.0 executables and the NSIS installer are published without
+  Authenticode signatures. Every final release asset retains SHA-256 checksums
+  and gains identity-bound GitHub build-provenance attestations so downloads
+  can be verified without storing a signing private key in CI.
+- Reserved `Array::push` exposes its checked store to optimized callers while
+  retaining fallible growth as a cold path; slice construction and append now
+  reserve once and initialize their destination range directly.
+- A logical `_test` module may access private fields and methods of structures
+  and enums declared by its paired production module. The privilege remains
+  one-way: test modules cannot be imported by runtime modules and cannot export
+  proxy declarations.
+- `longbow test` compiles each logical test module once, including attached
+  source files. `flecha test --whole-module` selects the same scope explicitly;
+  file-only selection remains the default for `flecha test`. Completed test
+  results stream immediately in verbose mode, and failures stream in both modes.
+
+- JSON serialization and deserialization now belong to Flecha library
+  behaviors. The compiler no longer recognizes a special `json` decoration,
+  generates JSON methods, or provides `__json_slice_append`. Upgrade to the
+  behavior-based JSON library and replace `T::fromJson(source)` with
+  `json::from<T>(source)`. See [migration details](docs/json-library-migration.md).
+
+### Added
+
+- `std::io::stream::read_all` collects an arbitrary reader into an owning byte
+  buffer with an explicit size limit and valid partial results on failure.
+- `BufferedReader::readUntil` and `readLine` provide bounded multi-byte record
+  reads with delimiter-aware EOF handling and valid partial results on error.
+- `std::time::civil` provides validated proleptic-Gregorian UTC values,
+  timestamp conversion, and strict parse/canonical-format RFC 3339 support.
+- `std::encoding::binary` supports canonical ZigZag signed varints for `i8`,
+  `i16`, `i32`, and `i64`, including slice, cursor, and growable-buffer APIs.
+- Standard-library contributors now have focused Make targets for all
+  Flecha-authored module tests, one selected test source, and the broader
+  native/runtime CTest fixtures. The documented workflow includes API-reference
+  verification and guidance for allocation-failure, sanitizer, full-suite, and
+  cross-platform validation.
+- `std::encoding::base64url` provides separate strict padded and unpadded RFC
+  4648 Base64url operations with checked lengths and owning byte adapters.
+- `std::encoding::percent` provides strict byte-oriented RFC 3986 component
+  encoding with uppercase escapes and validation before allocation.
+- `std::net::address::Ipv6Address::parse` accepts strict dotted-decimal IPv4
+  tails and continues to emit canonical hexadecimal IPv6 text.
+- `std::text::utf8` exposes allocation-free boundary inspection and reverse
+  decoding with the same validation errors as forward decoding.
+- `std::text::ascii::char_to_int` converts one ASCII decimal digit to its
+  `u8` numeric value and reports `ParseError.InvalidSyntax` for non-digits.
+- Fixed-array types and repeat initializers accept visible integer module
+  constants as lengths, including forward declarations and imported constants.
+- Scoped, single-threaded async execution is a v0.4 release gate. The initial
+  public boundary includes generated-frame borrow validation, a versioned
+  compiler/runtime ABI, production `async main` execution, and fail-closed
+  diagnostics for deferred interoperability forms.
+- `once func` values may be initialized, assigned, passed, or returned as
+  `none`, defaulted in typed locals and zeroable aggregates, compared with
+  `none` to test emptiness, and later reinitialized. Invoking an empty once
+  callable now produces a structured call-site crash instead of reaching a
+  null native function pointer. Reusable callable types remain nonempty.
+- Managed owning slices can be borrowed without transfer as `&own []T` and
+  mutated through `->append` / `->clear`; `&const own []T` provides shared,
+  read-only access to `->capacity`. Checked-reference alias and lifetime rules
+  continue to protect the owner, while ordinary `[]T` remains non-resizable.
+- Owning-slice type patterns such as `T.isof<own []Element>` bind an element
+  type in selected behavior and generic branches, including nested owners.
+  Nonselected type branches are discarded before semantic checking.
+- Behavior field loops support `proceed` for the next field and `break` for
+  exiting the field pack, while nested runtime loops keep their own targets.
+  `jumpto` remains rejected.
+
+- Behavior field iteration composes with `while`, counted `loop`, and range
+  loops. Reflected metadata, field projections, and type queries expand before
+  ordinary runtime analysis. Compile-time validations remain outside runtime
+  selection; descriptor escapes and unsupported loop transfers remain errors.
+- Behavior field reflection now supports `field::isPrivate()` and bounded
+  `field::requireUnique(key)` validation. Libraries can exclude private fields
+  and reject duplicate compile-time names without generating runtime checks.
+- Behavior expansion supports `T::require` / `field::require` compile-time
+  diagnostics and folds `T.isof<...>` / `F.isof<...>` before analyzing selected
+  branches. Generic constraints recognize prospective behavior interface roots,
+  subject to complete validation and rollback before publication.
+- Interface calls now support ownership verification from contracts for managed
+  values and references, including default/protected behavior reader methods.
+  Mutable virtual calls invalidate owning-field aliases, including deferred
+  calls; unsupported raw allocation effects remain rejected.
+- Flecha now builds and installs `flecha-lsp`. The Visual Studio Code extension
+  starts it for compiler diagnostics, hover information, go to definition,
+  references, completion, rename, and semantic tokens, with configurable
+  server/compiler paths, protocol tracing, and a restart command for
+  development builds.
+- Compiler bundles include the matching `flecha-lsp` and VS Code client. The
+  extension discovers both compiler tools relative to a relocated bundle and
+  otherwise selects a colocated pair from `PATH`, preventing an obsolete
+  standalone server from shadowing the current compiler.
+- The Neovim plugin now starts `flecha-lsp` automatically for Flecha buffers,
+  discovers Longbow workspace roots, reuses an existing compatible client, and
+  supports explicit server/compiler overrides for development checkouts.
+
+### Fixed
+
+- Selected module imports accept per-entry aliases, including forms such as
+  `::{errors as text_errors, strings, utf8}`.
+- `try ... peek` blocks may return from their enclosing function, allowing
+  failure branches to choose an explicit result while implicit propagation
+  remains the default when the block completes normally.
+- Private-method diagnostics now use source-level names such as
+  `Box::hidden` instead of leaking internal module prefixes such as `$m1$`.
+- Borrow-origin classification now uses one recursive, cycle-safe definition
+  across semantic validation and borrow checking. Tuple-return chains and
+  nested owned aggregates retain their origins through every call boundary.
+- Recursive owning-slice structures no longer overflow the compiler stack
+  during reference analysis or destruction generation. Recursive cleanup
+  preserves custom teardown and reverse element destruction order.
+- Managed owning slices returned through interfaces retain automatic cleanup
+  instead of being tracked as raw allocations, including tuple results.
+- Prospective behavior conformance recognizes imported decoration shorthand
+  such as `@json`, consistently with semantic decoration resolution.
+
 ## 0.3.3 - 2026-11-15
 
 Flecha 0.3.3 fixes Longbow compatibility checks for Git-derived development

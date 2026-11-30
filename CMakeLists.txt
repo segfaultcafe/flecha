@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(Flecha VERSION 0.3.3 LANGUAGES C CXX)
+project(Flecha VERSION 0.4.0 LANGUAGES C CXX)
 
 include(cmake/check_compiler_version.cmake)
 include(CTest)
@@ -47,6 +47,7 @@ add_subdirectory(src/semantic)
 add_subdirectory(src/analyzer)
 add_subdirectory(src/lowering)
 add_subdirectory(src/runtime)
+add_subdirectory(src/lsp)
 add_subdirectory(src/codegen)
 add_subdirectory(src/memory)
 add_subdirectory(src/utils)
@@ -96,7 +97,7 @@ if(UNIX AND NOT APPLE)
     target_link_options(longbow PRIVATE -Wl,--disable-new-dtags)
 endif()
 
-install(TARGETS flecha longbow
+install(TARGETS flecha longbow flecha-lsp
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
 
@@ -153,6 +154,9 @@ install(DIRECTORY editors/vscode/
     PATTERN ".vscodeignore" EXCLUDE
     PATTERN "node_modules" EXCLUDE
     PATTERN "package-lock.json" EXCLUDE
+    PATTERN "vscode/extension.js" EXCLUDE
+    PATTERN "vscode/tool-paths.js" EXCLUDE
+    PATTERN "tests" EXCLUDE
     PATTERN "*.vsix" EXCLUDE
 )
 install(FILES README.md CHANGELOG.md CONTRIBUTING.md CODE_STYLE.md SPEC.md LICENSE
@@ -178,9 +182,56 @@ endif()
 
 set(CPACK_PACKAGE_NAME "Flecha")
 set(CPACK_PACKAGE_VENDOR "Flecha")
-set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
-set(CPACK_PACKAGE_FILE_NAME
-    "flecha-${PROJECT_VERSION}-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}"
+set(CPACK_PACKAGE_CONTACT "Flecha maintainers <maintainers@flecha-lang.org>")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY
+    "The Flecha programming language, toolchain, and language server"
 )
-set(CPACK_GENERATOR "TGZ;ZIP")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/segfaultcafe/flecha")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+
+if(WIN32)
+    set(FLECHA_PACKAGE_PLATFORM "windows-x86_64")
+    set(CPACK_GENERATOR "TGZ;ZIP;NSIS")
+elseif(APPLE)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
+        set(FLECHA_PACKAGE_PLATFORM "macos-arm64")
+    else()
+        set(FLECHA_PACKAGE_PLATFORM "macos-x86_64")
+    endif()
+    set(CPACK_GENERATOR "TGZ;ZIP")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(FLECHA_PACKAGE_PLATFORM "linux-x86_64")
+    set(CPACK_GENERATOR "TGZ;ZIP;DEB")
+else()
+    string(TOLOWER "${CMAKE_SYSTEM_NAME}" _flecha_system_name)
+    set(FLECHA_PACKAGE_PLATFORM
+        "${_flecha_system_name}-${CMAKE_SYSTEM_PROCESSOR}"
+    )
+    set(CPACK_GENERATOR "TGZ;ZIP")
+endif()
+
+set(CPACK_PACKAGE_FILE_NAME
+    "flecha-${PROJECT_VERSION}-${FLECHA_PACKAGE_PLATFORM}"
+)
+set(CPACK_PACKAGE_INSTALL_DIRECTORY "Flecha")
+set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_SOURCE_DIR}/LICENSE")
+set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_SOURCE_DIR}/cmake/cpack_options.cmake")
+
+set(CPACK_DEBIAN_PACKAGE_NAME "flecha")
+set(CPACK_DEBIAN_PACKAGE_SECTION "devel")
+set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "clang, binutils, libc6-dev")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_SOURCE_DIR}/packaging/debian/postinst"
+    "${CMAKE_SOURCE_DIR}/packaging/debian/prerm"
+)
+
+set(CPACK_NSIS_DISPLAY_NAME "Flecha ${PROJECT_VERSION}")
+set(CPACK_NSIS_PACKAGE_NAME "Flecha")
+set(CPACK_NSIS_INSTALL_ROOT "$PROGRAMFILES64")
+set(CPACK_NSIS_MODIFY_PATH ON)
+set(CPACK_NSIS_ENABLE_UNINSTALL_BEFORE_INSTALL ON)
+set(CPACK_NSIS_HELP_LINK "https://github.com/segfaultcafe/flecha")
+set(CPACK_NSIS_URL_INFO_ABOUT "https://github.com/segfaultcafe/flecha")
 include(CPack)

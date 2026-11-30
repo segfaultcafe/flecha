@@ -1,5 +1,6 @@
 #include "semantic/semantic_type.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <unordered_set>
 #include <utility>
@@ -67,22 +68,60 @@ bool SemanticType::ContainsOwnedSlice() const {
     return false;
 }
 
+bool CanCarryBorrow(SemanticType type) {
+    std::unordered_set<const StructureType*> structures;
+    const auto carries = [&](const auto& self, SemanticType candidate) -> bool {
+        if (candidate.HasBorrowedLifetime() ||
+            candidate.Kind() == SemanticTypeKind::Function ||
+            candidate.Kind() == SemanticTypeKind::Task)
+            return true;
+        if (candidate.Kind() == SemanticTypeKind::Tuple)
+            return std::any_of(
+                candidate.Elements().begin(), candidate.Elements().end(),
+                [&](SemanticType element) { return self(self, element); });
+        if (candidate.Kind() == SemanticTypeKind::Array ||
+            candidate.Kind() == SemanticTypeKind::OwnedBuffer ||
+            candidate.Kind() == SemanticTypeKind::OwnedSlice)
+            return self(self, *candidate.Target());
+        if (candidate.Kind() != SemanticTypeKind::Structure ||
+            !candidate.Structure()->validLayout ||
+            !structures.insert(candidate.Structure()).second)
+            return false;
+        return std::any_of(candidate.Structure()->fields.begin(),
+                           candidate.Structure()->fields.end(),
+                           [&](const StructureField& field) {
+                               return self(self, field.type);
+                           });
+    };
+    return carries(carries, type);
+}
+
 bool SemanticType::ContainsReference() const {
-    if (_kind == SemanticTypeKind::Reference) return true;
-    if (_kind == SemanticTypeKind::Structure) {
-        if (!_structure->validLayout) return false;
-        for (const auto& field : _structure->fields)
-            if (field.type.ContainsReference()) return true;
-    }
-    if (_kind == SemanticTypeKind::Array ||
-        _kind == SemanticTypeKind::OwnedBuffer ||
-        _kind == SemanticTypeKind::OwnedSlice ||
-        _kind == SemanticTypeKind::Slice)
-        return Target()->ContainsReference();
-    if (_kind == SemanticTypeKind::Tuple)
-        for (const auto& element : Elements())
-            if (element.ContainsReference()) return true;
-    return false;
+    // Slices and owners can lead back to an already visited structure even
+    // when every concrete layout is valid. Search each structure once, while
+    // still checking fields after a recursive edge for actual references.
+    std::unordered_set<const StructureType*> visited;
+    const auto contains = [&](const auto& self,
+                              const SemanticType& type) -> bool {
+        if (type.Kind() == SemanticTypeKind::Reference) return true;
+        if (type.Kind() == SemanticTypeKind::Structure) {
+            const StructureType* structure = type.Structure();
+            if (!structure->validLayout || !visited.insert(structure).second)
+                return false;
+            for (const auto& field : structure->fields)
+                if (self(self, field.type)) return true;
+        }
+        if (type.Kind() == SemanticTypeKind::Array ||
+            type.Kind() == SemanticTypeKind::OwnedBuffer ||
+            type.Kind() == SemanticTypeKind::OwnedSlice ||
+            type.Kind() == SemanticTypeKind::Slice)
+            return self(self, *type.Target());
+        if (type.Kind() == SemanticTypeKind::Tuple)
+            for (const auto& element : type.Elements())
+                if (self(self, element)) return true;
+        return false;
+    };
+    return contains(contains, *this);
 }
 
 bool SemanticType::ContainsInvalidDefaultConstruction() const {
@@ -111,6 +150,7 @@ bool SemanticType::ContainsInvalidDefaultConstruction() const {
 }
 
 bool SemanticType::IsZeroable() const {
+    if (_kind == SemanticTypeKind::Function) return Signature().isOnce;
     if (_kind == SemanticTypeKind::Enum) return _enum->defaultValue.has_value();
     if (_kind == SemanticTypeKind::Structure)
         return _structure->validLayout && _structure->zero;
@@ -129,6 +169,7 @@ bool SemanticType::IsZeroable() const {
 }
 
 bool SemanticType::IsTriviallyZeroable() const {
+    if (_kind == SemanticTypeKind::Function) return Signature().isOnce;
     if (_kind == SemanticTypeKind::Enum)
         return _enum->defaultValue.has_value() && *_enum->defaultValue == 0;
     if (_kind == SemanticTypeKind::Structure) {
@@ -150,7 +191,12 @@ bool SemanticType::IsTriviallyZeroable() const {
 }
 
 bool SemanticType::IsCopyable() const {
-    if (_kind == SemanticTypeKind::Function) return false;
+    if (_kind == SemanticTypeKind::Task ||
+        _kind == SemanticTypeKind::CheckedAsyncResult)
+        return false;
+    if (_kind == SemanticTypeKind::Function ||
+        _kind == SemanticTypeKind::Interface)
+        return false;
     if (_kind == SemanticTypeKind::OwnedBuffer ||
         _kind == SemanticTypeKind::OwnedSlice)
         return false;
@@ -167,6 +213,8 @@ bool SemanticType::IsCopyable() const {
 }
 
 bool SemanticType::IsImmovable() const {
+    if (_kind == SemanticTypeKind::CheckedAsyncResult)
+        return Target()->IsImmovable();
     if (_kind == SemanticTypeKind::Structure) {
         if (!_structure->validLayout) return false;
         if (_structure->tear && _structure->tear->IsUnsafe()) return true;
@@ -181,6 +229,7 @@ bool SemanticType::IsImmovable() const {
 }
 
 bool SemanticType::OwnsStorage() const {
+    if (_kind == SemanticTypeKind::Task) return true;
     // Every structure has a lifetime even when its default tear is empty.
     if (_kind == SemanticTypeKind::Structure) return true;
     if (_kind == SemanticTypeKind::Array) return Target()->OwnsStorage();
@@ -196,7 +245,8 @@ bool SemanticType::OwnsStorage() const {
 bool SemanticType::operator==(const SemanticType& other) const {
     return _kind == other._kind && _isConst == other._isConst &&
            _family == other._family && _structure == other._structure &&
-           _enum == other._enum && _length == other._length &&
+           _enum == other._enum && _interface == other._interface &&
+           _length == other._length &&
            ((_signature == nullptr && other._signature == nullptr) ||
             (_signature != nullptr && other._signature != nullptr &&
              *_signature == *other._signature)) &&
@@ -214,7 +264,7 @@ bool CallableSignature::operator==(const CallableSignature& other) const {
            resultContracts == other.resultContracts &&
            borrowSourceIndices == other.borrowSourceIndices &&
            isUnsafe == other.isUnsafe && isOnce == other.isOnce &&
-           isCrashable == other.isCrashable;
+           isCrashable == other.isCrashable && isAsync == other.isAsync;
 }
 
 SemanticType SemanticType::FromSyntax(const core::TypeNode& type) {
@@ -259,6 +309,9 @@ std::string SemanticType::Name() const {
         case SemanticTypeKind::Structure:
             return _structure->displayName.empty() ? _structure->name
                                                    : _structure->displayName;
+        case SemanticTypeKind::Interface:
+            return _interface->displayName.empty() ? _interface->name
+                                                   : _interface->displayName;
         case SemanticTypeKind::ErrorValue:
             return "error";
         case SemanticTypeKind::NamedError:
@@ -325,10 +378,15 @@ std::string SemanticType::Name() const {
             return "null";
         case SemanticTypeKind::None:
             return "none";
+        case SemanticTypeKind::CheckedAsyncResult:
+            return "checked-async<" + Target()->Name() + ">";
+        case SemanticTypeKind::Task:
+            return "task<" + Target()->Name() + ">";
         case SemanticTypeKind::Function:
             if (!_signature) return "function";
             {
-                std::string name = _signature->isUnsafe ? "unsafe " : "";
+                std::string name = _signature->isAsync ? "async " : "";
+                if (_signature->isUnsafe) name += "unsafe ";
                 if (_signature->isOnce) name += "once ";
                 name += "func(";
                 for (std::size_t i = 0; i < _signature->parameters.size();
@@ -430,9 +488,36 @@ SemanticType SemanticType::FromSyntax(core::PrimitiveType type) {
     return Error();
 }
 
+bool MatchesTypeQuery(SemanticType value, SemanticType candidate,
+                      bool typeSetQuery) {
+    if (value.IsError() || candidate.IsError()) return false;
+    if (typeSetQuery) {
+        value = value.WithoutConst();
+        candidate = candidate.WithoutConst();
+    }
+    if (value == candidate) return true;
+    if (value.Kind() == SemanticTypeKind::Reference) value = *value.Target();
+    if (candidate.Kind() != SemanticTypeKind::Interface) return false;
+    const auto* target = candidate.Interface();
+    const auto contains = [target](const auto& interfaces) {
+        return std::find(interfaces.begin(), interfaces.end(), target) !=
+               interfaces.end();
+    };
+    if (value.Structure())
+        return contains(value.Structure()->conformanceClosure);
+    if (value.Enum()) return contains(value.Enum()->conformanceClosure);
+    return value.Interface() && (value.Interface() == target ||
+                                 contains(value.Interface()->ancestors));
+}
+
 bool IsAssignable(SemanticType destination, SemanticType source) {
     if (destination.IsError() || source.IsError()) return true;
     if (destination.WithoutConst() == source.WithoutConst()) return true;
+    if (destination.Kind() == SemanticTypeKind::Function &&
+        source.Kind() == SemanticTypeKind::None)
+        return destination.Signature().isOnce;
+    if (CanImplicitlyConvertInterfaceReference(source, destination))
+        return true;
     if (destination.Kind() == SemanticTypeKind::Function &&
         source.Kind() == SemanticTypeKind::Function &&
         destination.Signature().isOnce && !source.Signature().isOnce) {
@@ -509,6 +594,7 @@ bool IsAssignable(SemanticType destination, SemanticType source) {
     return source.Kind() == SemanticTypeKind::None &&
            destination.Kind() != SemanticTypeKind::Void &&
            destination.Kind() != SemanticTypeKind::Function &&
+           destination.Kind() != SemanticTypeKind::Interface &&
            !destination.IsBorrowed();
 }
 
@@ -532,8 +618,51 @@ bool CanReborrow(SemanticType destination, SemanticType source) {
            (destination.Target()->IsConst() || !source.Target()->IsConst());
 }
 
+bool CanImplicitlyConvertInterfaceReference(SemanticType source,
+                                            SemanticType destination) {
+    if (source.Kind() != SemanticTypeKind::Reference ||
+        destination.Kind() != SemanticTypeKind::Reference ||
+        destination.Target()->Kind() != SemanticTypeKind::Interface ||
+        (!destination.Target()->IsConst() && source.Target()->IsConst()))
+        return false;
+
+    const InterfaceType* target = destination.Target()->Interface();
+    const auto contains = [target](const auto& interfaces) {
+        return std::find(interfaces.begin(), interfaces.end(), target) !=
+               interfaces.end();
+    };
+    const SemanticType origin = *source.Target();
+    if (origin.Kind() == SemanticTypeKind::Structure)
+        return contains(origin.Structure()->conformanceClosure);
+    if (origin.Kind() == SemanticTypeKind::Enum)
+        return contains(origin.Enum()->conformanceClosure);
+    if (origin.Kind() != SemanticTypeKind::Interface) return false;
+    const InterfaceType* sourceInterface = origin.Interface();
+    return sourceInterface == target || contains(sourceInterface->ancestors);
+}
+
 bool CanExplicitlyCast(SemanticType source, SemanticType destination) {
     if (source.IsError() || destination.IsError()) return true;
+    if (destination.Kind() == SemanticTypeKind::Reference &&
+        destination.Target()->Kind() == SemanticTypeKind::Interface) {
+        const InterfaceType* target = destination.Target()->Interface();
+        const auto contains = [target](const auto& interfaces) {
+            return std::find(interfaces.begin(), interfaces.end(), target) !=
+                   interfaces.end();
+        };
+        if (source.Kind() == SemanticTypeKind::Structure)
+            return (destination.Target()->IsConst() || !source.IsConst()) &&
+                   contains(source.Structure()->conformanceClosure);
+        if (source.Kind() == SemanticTypeKind::Enum)
+            return (destination.Target()->IsConst() || !source.IsConst()) &&
+                   contains(source.Enum()->conformanceClosure);
+        if (source.Kind() != SemanticTypeKind::Reference ||
+            source.Target()->Kind() != SemanticTypeKind::Interface ||
+            (!destination.Target()->IsConst() && source.Target()->IsConst()))
+            return false;
+        const InterfaceType* origin = source.Target()->Interface();
+        return origin == target || contains(origin->ancestors);
+    }
     if (source.Kind() == SemanticTypeKind::Slice &&
         source.Target()->WithoutConst().Kind() == SemanticTypeKind::U8 &&
         destination.Kind() == SemanticTypeKind::StringView)

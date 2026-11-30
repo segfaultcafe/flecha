@@ -1,5 +1,10 @@
 # Modules and imports
 
+> **Flecha 0.4 blocker:** [Namespace Attachment](IFG/IFG_2026_0001.txt)
+> extends this model by allowing source units in physical submodule folders to
+> contribute to logical modules in an ancestor namespace. The contract is
+> accepted but not yet implemented; the rules below describe current behavior.
+
 Beginning with Flecha 0.2.1, a module is a logical scope assembled from source
 units, not a single file. Every `.fl` file declares the logical module it
 contributes to, and the filename does not determine module identity.
@@ -85,13 +90,14 @@ Directory imports select declared logical module names:
 ```flecha
 @imports
     :: root::ui::*
-    :: lib::std::containers::{array, algorithms};
+    :: lib::std::containers::{array as raw_array, algorithms};
 ```
 
 `*` discovers every logical module declared directly in the directory and does
-not recurse. Braces select module names, not declarations or filenames. A
-logical module appears once even when several files contribute to it, and a
-repeated import of the same canonical module is deduplicated.
+not recurse. Braces select module names, not declarations or filenames, and
+each selected name may use `as` to define its local namespace. A logical module
+appears once even when several files contribute to it, and a repeated import of
+the same canonical module is deduplicated.
 
 ## Overlapping same-named imports
 
@@ -177,9 +183,10 @@ Longbow discovers and runs every source file declaring a `_test` module so a
 project-wide run still executes the complete suite. Imports remain source-local
 in test modules too.
 
-The paired test module can access module-private top-level declarations in its
-production module. That privilege does not expose private structure or enum
-members and does not re-export production declarations.
+The paired test module can access module-private top-level declarations and
+private structure or enum members in its production module. The privilege is
+one-way and does not re-export production declarations: test modules cannot be
+imported by runtime modules or export proxy declarations.
 
 ## Compilation and identity
 
@@ -209,3 +216,5 @@ FFI linkage contracts remain outside this implementation.
 See [Logical module composition](module_composition.md) for the precise 0.2.1
 contract, [Longbow](longbow.md) for project workflows, and
 [the module example](../examples/modules/src/main.fl) for a runnable project.
+Library architecture conventions built on this model are collected in the
+[module-organization IFG](IFG/IFG_2026_0003.txt).

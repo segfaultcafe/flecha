@@ -22,8 +22,11 @@ enum class AstNodeKind {
     CallableTypeDeclaration,
     ErrorDeclaration,
     EnumDeclaration,
+    InterfaceDeclaration,
+    InterfaceMethod,
     TypeSetDeclaration,
     DecorationDeclaration,
+    BehaviorDeclaration,
     ModuleConstantDeclaration,
     StructureDeclaration,
     StructureField,
@@ -38,6 +41,7 @@ enum class AstNodeKind {
     IfStatement,
     WhileStatement,
     RangeStatement,
+    FieldIterationStatement,
     ProceedStatement,
     BreakStatement,
     JumpToStatement,
@@ -58,6 +62,9 @@ enum class AstNodeKind {
     UnaryExpression,
     BinaryExpression,
     AssignmentExpression,
+    TryExpression,
+    AwaitExpression,
+    SpawnExpression,
     CallExpression,
     MemberCallExpression,
     MemberAccessExpression,
@@ -84,12 +91,16 @@ class AstNode {
     source::SourceRange _range;
 };
 
-enum class DecorationArgumentKind { Identifier, String };
+class Expression;
+
+enum class DecorationArgumentKind { Identifier, String, Expression };
 
 struct DecorationArgument final {
     DecorationArgumentKind kind;
     std::string value;
     source::SourceRange range;
+    // Shared immutable syntax preserves applications copied to specializations.
+    std::shared_ptr<const Expression> expression;
 };
 
 struct DecorationApplication final {
@@ -127,6 +138,13 @@ class Declaration : public AstNode {
     std::size_t ownerTokenIndex = 0;
     std::vector<source::SourceRange> instantiationOrigins;
     std::string specializationName;
+    // Stable, qualified identity for generated closed specializations. Unlike
+    // specializationName, this is compiler-internal and never user-facing.
+    std::string specializationIdentity;
+    // Retain canonical arguments so later compiler-owned bodies can reuse
+    // existing specializations without re-expanding source templates.
+    const Declaration* specializationOrigin = nullptr;
+    std::vector<std::vector<Token>> specializationArguments;
     std::vector<DecorationApplication> decorations;
 };
 
@@ -255,10 +273,14 @@ class TypeNode final : public AstNode {
 
     TypeNode(source::SourceRange range, TypeKind typeKind,
              std::unique_ptr<TypeNode> target, bool isConst = false,
-             source::SourceRange qualifierRange = {}, std::uint64_t length = 0)
+             source::SourceRange qualifierRange = {}, std::uint64_t length = 0,
+             std::string lengthName = {},
+             source::SourceRange lengthRange = {})
         : AstNode(range),
           _typeKind(typeKind),
           _length(length),
+          _lengthName(std::move(lengthName)),
+          _lengthRange(lengthRange),
           _target(std::move(target)),
           _isConst(isConst),
           _qualifierRange(qualifierRange) {
@@ -282,13 +304,22 @@ class TypeNode final : public AstNode {
     }
     [[nodiscard]] TypeKind TypeForm() const { return _typeKind; }
     [[nodiscard]] std::uint64_t Length() const { return _length; }
+    [[nodiscard]] const std::string& LengthName() const { return _lengthName; }
+    [[nodiscard]] const source::SourceRange& LengthRange() const {
+        return _lengthRange;
+    }
     [[nodiscard]] PrimitiveType Type() const {
         assert(_typeKind == TypeKind::Primitive);
         return _type;
     }
     OwnershipContract Contract() const { return _contract; }
     void SetContract(OwnershipContract contract) { _contract = contract; }
+    void SetConst(source::SourceRange qualifierRange) {
+        _isConst = true;
+        _qualifierRange = qualifierRange;
+    }
     [[nodiscard]] const TypeNode* Target() const { return _target.get(); }
+    [[nodiscard]] TypeNode* Target() { return _target.get(); }
     [[nodiscard]] bool IsConst() const { return _isConst; }
     [[nodiscard]] const source::SourceRange& QualifierRange() const {
         return _qualifierRange;
@@ -299,6 +330,8 @@ class TypeNode final : public AstNode {
     TypeKind _typeKind;
     std::string _name;
     std::uint64_t _length = 0;
+    std::string _lengthName;
+    source::SourceRange _lengthRange;
     PrimitiveType _type = PrimitiveType::Void;
     std::unique_ptr<TypeNode> _target;
     std::vector<std::unique_ptr<TypeNode>> _elements;
@@ -345,17 +378,24 @@ struct EnumVariant final {
     source::SourceRange discriminantRange;
 };
 
+struct NominalParent final {
+    std::string name;
+    source::SourceRange range;
+};
+
 class EnumDeclaration final : public Declaration {
    public:
     EnumDeclaration(source::SourceRange range, std::string name,
                     source::SourceRange nameRange,
                     std::unique_ptr<TypeNode> backingType,
-                    std::vector<EnumVariant> variants)
+                    std::vector<EnumVariant> variants,
+                    std::vector<NominalParent> conformances = {})
         : Declaration(range),
           _name(std::move(name)),
           _nameRange(nameRange),
           _backingType(std::move(backingType)),
-          _variants(std::move(variants)) {}
+          _variants(std::move(variants)),
+          _conformances(std::move(conformances)) {}
 
     [[nodiscard]] AstNodeKind Kind() const override {
         return AstNodeKind::EnumDeclaration;
@@ -368,12 +408,16 @@ class EnumDeclaration final : public Declaration {
     [[nodiscard]] const std::vector<EnumVariant>& Variants() const {
         return _variants;
     }
+    [[nodiscard]] const std::vector<NominalParent>& Conformances() const {
+        return _conformances;
+    }
 
    private:
     std::string _name;
     source::SourceRange _nameRange;
     std::unique_ptr<TypeNode> _backingType;
     std::vector<EnumVariant> _variants;
+    std::vector<NominalParent> _conformances;
 };
 
 class TypeSetDeclaration final : public Declaration {
@@ -402,21 +446,58 @@ class TypeSetDeclaration final : public Declaration {
     std::vector<std::unique_ptr<TypeNode>> _members;
 };
 
+enum class DecorationTarget {
+    Invalid,
+    Structure,
+    StructureField,
+    Enum,
+    Interface
+};
+
+struct DecorationParameter final {
+    source::SourceRange range;
+    std::unique_ptr<TypeNode> type;
+    std::string name;
+    source::SourceRange nameRange;
+    // A missing type denotes a literal marker, currently only `structure`.
+    std::string marker;
+};
+
+struct DecorationSignature final {
+    source::SourceRange range;
+    source::SourceRange applicationRange;
+    std::vector<DecorationParameter> parameters;
+    DecorationTarget target = DecorationTarget::Invalid;
+    source::SourceRange targetKeywordRange;
+    source::SourceRange targetRange;
+    std::vector<std::string> targetPath;
+    std::vector<source::SourceRange> targetPathRanges;
+};
+
 class DecorationDeclaration final : public Declaration {
    public:
     DecorationDeclaration(source::SourceRange range, std::string name,
-                          source::SourceRange nameRange)
-        : Declaration(range), _name(std::move(name)), _nameRange(nameRange) {}
+                          source::SourceRange nameRange, bool hasBody = false,
+                          std::vector<DecorationSignature> signatures = {})
+        : Declaration(range),
+          _name(std::move(name)),
+          _nameRange(nameRange),
+          _hasBody(hasBody),
+          _signatures(std::move(signatures)) {}
 
     [[nodiscard]] AstNodeKind Kind() const override {
         return AstNodeKind::DecorationDeclaration;
     }
     [[nodiscard]] const std::string& Name() const { return _name; }
     [[nodiscard]] source::SourceRange NameRange() const { return _nameRange; }
+    [[nodiscard]] bool HasBody() const { return _hasBody; }
+    [[nodiscard]] const auto& Signatures() const { return _signatures; }
 
    private:
     std::string _name;
     source::SourceRange _nameRange;
+    bool _hasBody;
+    std::vector<DecorationSignature> _signatures;
 };
 
 class StructureField final : public AstNode {
@@ -455,22 +536,28 @@ class StructureDeclaration final : public Declaration {
    public:
     StructureDeclaration(source::SourceRange range, std::string name,
                          source::SourceRange nameRange,
-                         std::vector<std::unique_ptr<StructureField>> fields)
+                         std::vector<std::unique_ptr<StructureField>> fields,
+                         std::vector<NominalParent> conformances = {})
         : Declaration(range),
           _name(std::move(name)),
           _nameRange(nameRange),
-          _fields(std::move(fields)) {}
+          _fields(std::move(fields)),
+          _conformances(std::move(conformances)) {}
     AstNodeKind Kind() const override {
         return AstNodeKind::StructureDeclaration;
     }
     const std::string& Name() const { return _name; }
     source::SourceRange NameRange() const { return _nameRange; }
     const auto& Fields() const { return _fields; }
+    [[nodiscard]] const std::vector<NominalParent>& Conformances() const {
+        return _conformances;
+    }
 
    private:
     std::string _name;
     source::SourceRange _nameRange;
     std::vector<std::unique_ptr<StructureField>> _fields;
+    std::vector<NominalParent> _conformances;
 };
 
 class Parameter final : public AstNode {
@@ -506,13 +593,16 @@ class Parameter final : public AstNode {
 
 enum class FunctionModifier : std::uint8_t {
     Private,
+    Protected,
     Override,
     Unsafe,
     Once,
     Export,
     Extern,
     Inline,
+    NoInline,
     Comptime,
+    Async,
 };
 
 class BlockStatement final : public Statement {
@@ -593,6 +683,9 @@ class FunctionDeclaration final : public Declaration {
         return false;
     }
     [[nodiscard]] bool IsCrashable() const { return _isCrashable; }
+    [[nodiscard]] bool IsAsync() const {
+        return HasModifier(FunctionModifier::Async);
+    }
     [[nodiscard]] bool IsExtern() const {
         return HasModifier(FunctionModifier::Extern);
     }
@@ -622,6 +715,9 @@ class FunctionDeclaration final : public Declaration {
         return _parameters;
     }
     [[nodiscard]] const BlockStatement& Body() const { return *_body; }
+    void ReplaceBody(FunctionDeclaration& materialized) {
+        _body = std::move(materialized._body);
+    }
     [[nodiscard]] bool HasBorrowSources() const {
         return !_borrowSources.empty() || _borrowsVariadicPack;
     }
@@ -666,6 +762,96 @@ class FunctionDeclaration final : public Declaration {
     bool _isCrashable;
     bool _isTest = false;
     bool _isTestHarness = false;
+};
+
+// A behavior owns syntax only; its methods are never top-level functions.
+class BehaviorDeclaration final : public Declaration {
+   public:
+    explicit BehaviorDeclaration(source::SourceRange range)
+        : Declaration(range) {}
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::BehaviorDeclaration;
+    }
+
+    DecorationApplication decoration;
+    source::SourceRange keywordRange;
+    std::string targetParameter;
+    source::SourceRange parameterRange;
+    bool validParameter = false;
+    DecorationTarget target = DecorationTarget::Invalid;
+    source::SourceRange targetRange;
+    std::vector<NominalParent> roots;
+    std::vector<std::unique_ptr<FunctionDeclaration>> methods;
+};
+
+enum class MethodCategory : std::uint8_t {
+    Missing,
+    Virtual,
+    Default,
+    Final,
+    Invalid,
+};
+
+class InterfaceMethod final : public AstNode {
+   public:
+    InterfaceMethod(source::SourceRange range,
+                    std::unique_ptr<FunctionDeclaration> signature,
+                    MethodCategory category,
+                    source::SourceRange categoryRange = {})
+        : AstNode(range),
+          _signature(std::move(signature)),
+          _category(category),
+          _categoryRange(categoryRange) {}
+
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::InterfaceMethod;
+    }
+    [[nodiscard]] const FunctionDeclaration& Signature() const {
+        return *_signature;
+    }
+    [[nodiscard]] MethodCategory Category() const { return _category; }
+    [[nodiscard]] const source::SourceRange& CategoryRange() const {
+        return _categoryRange;
+    }
+
+   private:
+    std::unique_ptr<FunctionDeclaration> _signature;
+    MethodCategory _category;
+    source::SourceRange _categoryRange;
+};
+
+class InterfaceDeclaration final : public Declaration {
+   public:
+    InterfaceDeclaration(source::SourceRange range, std::string name,
+                         source::SourceRange nameRange,
+                         std::vector<NominalParent> parents,
+                         std::vector<std::unique_ptr<InterfaceMethod>> methods)
+        : Declaration(range),
+          _name(std::move(name)),
+          _nameRange(nameRange),
+          _parents(std::move(parents)),
+          _methods(std::move(methods)) {}
+
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::InterfaceDeclaration;
+    }
+    [[nodiscard]] const std::string& Name() const { return _name; }
+    [[nodiscard]] const source::SourceRange& NameRange() const {
+        return _nameRange;
+    }
+    [[nodiscard]] const std::vector<NominalParent>& Parents() const {
+        return _parents;
+    }
+    [[nodiscard]] const std::vector<std::unique_ptr<InterfaceMethod>>& Methods()
+        const {
+        return _methods;
+    }
+
+   private:
+    std::string _name;
+    source::SourceRange _nameRange;
+    std::vector<NominalParent> _parents;
+    std::vector<std::unique_ptr<InterfaceMethod>> _methods;
 };
 
 class AnonymousFunctionExpression final : public Expression {
@@ -802,6 +988,11 @@ struct Import final {
     std::string resolvedModule;
     source::SourceRange range;
 };
+struct NamespaceAttachment final {
+    std::vector<std::string> path;
+    std::vector<source::SourceRange> segmentRanges;
+    source::SourceRange range;
+};
 struct Module final {
     std::string id;
     std::string sourceId;
@@ -814,6 +1005,11 @@ struct Module final {
     bool test = false;
     std::string testPair;
     std::vector<Import> imports;
+    // Attached modules keep their physical source namespace for diagnostics
+    // and tooling while quiverId/quiverName describe logical ownership.
+    std::string physicalQuiverId;
+    std::string physicalQuiverName;
+    std::optional<NamespaceAttachment> namespaceAttachment;
 };
 
 enum class ForeignLanguage { C, Assembly };
@@ -840,6 +1036,7 @@ class CompilationUnit final : public AstNode {
     }
     std::string moduleName;
     bool privateModule = false;
+    std::optional<NamespaceAttachment> namespaceAttachment;
     std::vector<Import> imports;
     std::vector<Module> modules;
     std::vector<ForeignSource> foreignSources;
@@ -1164,11 +1361,15 @@ class ArrayExpression final : public Expression {
    public:
     ArrayExpression(source::SourceRange range,
                     std::vector<std::unique_ptr<Expression>> elements,
-                    bool repeat = false, std::uint64_t length = 0)
+                    bool repeat = false, std::uint64_t length = 0,
+                    std::string lengthName = {},
+                    source::SourceRange lengthRange = {})
         : Expression(range),
           _elements(std::move(elements)),
           _repeat(repeat),
-          _length(repeat ? length : _elements.size()) {}
+          _length(repeat ? length : _elements.size()),
+          _lengthName(std::move(lengthName)),
+          _lengthRange(lengthRange) {}
     [[nodiscard]] AstNodeKind Kind() const override {
         return AstNodeKind::ArrayExpression;
     }
@@ -1178,11 +1379,17 @@ class ArrayExpression final : public Expression {
     }
     [[nodiscard]] bool IsRepeat() const { return _repeat; }
     [[nodiscard]] std::uint64_t Length() const { return _length; }
+    [[nodiscard]] const std::string& LengthName() const { return _lengthName; }
+    [[nodiscard]] const source::SourceRange& LengthRange() const {
+        return _lengthRange;
+    }
 
    private:
     std::vector<std::unique_ptr<Expression>> _elements;
     bool _repeat;
     std::uint64_t _length;
+    std::string _lengthName;
+    source::SourceRange _lengthRange;
 };
 
 class MatchArm final : public AstNode {
@@ -1242,11 +1449,13 @@ class RangeStatement final : public Statement {
     RangeStatement(source::SourceRange range,
                    std::unique_ptr<BlockStatement> expansion,
                    const VariableDeclarationStatement* source,
-                   const VariableDeclarationStatement* indexBinding)
+                   const VariableDeclarationStatement* indexBinding,
+                   std::vector<const AstNode*> syntaxChildren)
         : Statement(range),
           _expansion(std::move(expansion)),
           _source(source),
-          _indexBinding(indexBinding) {}
+          _indexBinding(indexBinding),
+          _syntaxChildren(std::move(syntaxChildren)) {}
     [[nodiscard]] AstNodeKind Kind() const override {
         return AstNodeKind::RangeStatement;
     }
@@ -1259,11 +1468,31 @@ class RangeStatement final : public Statement {
     [[nodiscard]] const VariableDeclarationStatement* IndexBinding() const {
         return _indexBinding;
     }
+    // Original source nodes, owned by Expansion(), without synthetic nodes.
+    [[nodiscard]] const std::vector<const AstNode*>& SyntaxChildren() const {
+        return _syntaxChildren;
+    }
 
    private:
     std::unique_ptr<BlockStatement> _expansion;
     const VariableDeclarationStatement* _source;
     const VariableDeclarationStatement* _indexBinding;
+    std::vector<const AstNode*> _syntaxChildren;
+};
+
+// A bounded compiler-only field pack iteration; never a runtime loop.
+class FieldIterationStatement final : public Statement {
+   public:
+    explicit FieldIterationStatement(source::SourceRange range)
+        : Statement(range) {}
+    AstNodeKind Kind() const override {
+        return AstNodeKind::FieldIterationStatement;
+    }
+    source::SourceRange keywordRange, binderRange, fieldRange, targetRange,
+        valueTypeRange, descriptorRange, packRange;
+    std::string binder, target, valueType, descriptor;
+    std::unique_ptr<Expression> pack;
+    std::unique_ptr<BlockStatement> body;
 };
 
 class LiteralExpression final : public Expression {
@@ -1444,6 +1673,75 @@ class AssignmentExpression final : public Expression {
     std::unique_ptr<Expression> _target;
     std::unique_ptr<Expression> _value;
     TokenType _operatorType;
+};
+
+// Ordinary returned-error propagation; distinct from async execution failure.
+class TryExpression final : public Expression {
+   public:
+    TryExpression(
+        source::SourceRange range, std::unique_ptr<Expression> operand,
+        std::unique_ptr<VariableDeclarationStatement> peekBinding = nullptr,
+        std::unique_ptr<BlockStatement> peekBody = nullptr)
+        : Expression(range),
+          _operand(std::move(operand)),
+          _peekBinding(std::move(peekBinding)),
+          _peekBody(std::move(peekBody)) {}
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::TryExpression;
+    }
+    [[nodiscard]] const Expression& Operand() const { return *_operand; }
+    [[nodiscard]] const VariableDeclarationStatement* PeekBinding() const {
+        return _peekBinding.get();
+    }
+    [[nodiscard]] const BlockStatement* PeekBody() const {
+        return _peekBody.get();
+    }
+
+   private:
+    std::unique_ptr<Expression> _operand;
+    std::unique_ptr<VariableDeclarationStatement> _peekBinding;
+    std::unique_ptr<BlockStatement> _peekBody;
+};
+
+class AwaitExpression final : public Expression {
+   public:
+    AwaitExpression(source::SourceRange range,
+                    std::unique_ptr<Expression> operand,
+                    source::SourceRange operatorRange,
+                    bool forwardsFailure = false)
+        : Expression(range),
+          _operand(std::move(operand)),
+          _operatorRange(operatorRange),
+          _forwardsFailure(forwardsFailure) {}
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::AwaitExpression;
+    }
+    [[nodiscard]] const Expression& Operand() const { return *_operand; }
+    [[nodiscard]] source::SourceRange OperatorRange() const { return _operatorRange; }
+    [[nodiscard]] bool ForwardsFailure() const { return _forwardsFailure; }
+
+   private:
+    std::unique_ptr<Expression> _operand;
+    source::SourceRange _operatorRange;
+    bool _forwardsFailure;
+};
+
+class SpawnExpression final : public Expression {
+   public:
+    SpawnExpression(source::SourceRange range,
+                    std::unique_ptr<Expression> operand,
+                    source::SourceRange operatorRange)
+        : Expression(range), _operand(std::move(operand)),
+          _operatorRange(operatorRange) {}
+    [[nodiscard]] AstNodeKind Kind() const override {
+        return AstNodeKind::SpawnExpression;
+    }
+    [[nodiscard]] const Expression& Operand() const { return *_operand; }
+    [[nodiscard]] source::SourceRange OperatorRange() const { return _operatorRange; }
+
+   private:
+    std::unique_ptr<Expression> _operand;
+    source::SourceRange _operatorRange;
 };
 
 class CallExpression final : public Expression {

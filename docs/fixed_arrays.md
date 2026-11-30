@@ -12,13 +12,18 @@ allocate a separate heap buffer. See the runnable
 [4]u8 values = [10, 20, 30, 40];
 [4]u8 zeros = none;
 [4]u8 repeated = [7; 4];
+const usize WIDTH = 4;
+[WIDTH]u8 named = [7; WIDTH];
 inferred := [1, 2, 3]; // [3]i32
 [0]u8 empty = [];
 [2][3]u8 grid = [[1, 2, 3], [4, 5, 6]];
 ```
 
-Lengths in types and repeat initializers are nonnegative integer literals.
-Named constants and arbitrary expressions in those positions are not enabled.
+Lengths in types and repeat initializers are nonnegative integer literals or
+named integer module constants. The constant may be declared later in the
+logical module or imported from another module when it is visible in the
+current source unit. Local variables and arbitrary expressions are not enabled
+in those positions.
 Array literals allow a trailing comma. List element count must match the
 expected length exactly; missing elements are not implicitly zero-filled.
 `none` initializes the entire array recursively with defined zero values.
@@ -91,10 +96,12 @@ indices known to exceed the length are rejected at compile time. No index
 is valid for a zero-length array. Other indices receive an unsigned runtime
 bounds check before address derivation or element access.
 
-Invalid runtime accesses execute `llvm.trap` and terminate the program. This
-also applies to writes and taking an element's address. Unsafe blocks do not
-disable bounds checks; unchecked array operations are not exposed. Bounds
-failure does not return an error value or unwind scope cleanups.
+Invalid runtime accesses call `flecha_runtime_v1_bounds_error` and terminate
+through the structured crash reporter with the index, length, source location,
+registers, and stack trace. This also applies to writes and taking an element's
+address. Unsafe blocks do not disable bounds checks; unchecked array operations
+are not exposed. Bounds failure does not return an error value or unwind scope
+cleanups.
 
 Indexing captures its receiver first, then evaluates its index once. For a
 store, bounds checking finishes before the right-hand side evaluates; the
@@ -155,7 +162,7 @@ Existing type, initialization, const, borrow, and unsafe diagnostics also apply.
 `make test` includes parser/range/recovery tests, semantic and flow regressions,
 bound IR and LLVM verification, and `NativeSemanticTests.FixedArrays`. Native
 coverage checks copies, returns, nested/empty arrays, side-effect order, and
-bounds traps for reads, writes, borrows, nested indices, and unsafe accesses.
+bounds diagnostics for reads, writes, borrows, nested indices, and unsafe accesses.
 The sanitizer target includes the compiler and native harness/runtime checks.
 
 Arrays lower to LLVM array values and native addresses, with entry-block

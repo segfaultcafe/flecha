@@ -95,138 +95,832 @@ TEST(SemanticTypeTests, RepresentsEverySyntaxPrimitive) {
                               SemanticType(SemanticTypeKind::U8)));
 }
 
-TEST(SemanticTests, DerivesDeterministicJsonFieldMetadata) {
+TEST(SemanticTypeTests, FindsReferencesThroughRecursiveSliceGraphs) {
+    StructureType first;
+    StructureType second;
+    first.validLayout = second.validLayout = true;
+    first.fields.push_back({"children", SemanticType(
+        SemanticTypeKind::OwnedSlice, SemanticType(&first)), nullptr});
+    EXPECT_FALSE(SemanticType(&first).ContainsReference());
+    first.fields.push_back({"others", SemanticType(
+        SemanticTypeKind::OwnedSlice, SemanticType(&second)), nullptr});
+    second.fields.push_back({"parents", SemanticType(
+        SemanticTypeKind::Slice, SemanticType(&first)), nullptr});
+    EXPECT_FALSE(SemanticType(&first).ContainsReference());
+    EXPECT_FALSE(SemanticType(&second).ContainsReference());
+    second.fields.push_back({"reference", SemanticType(
+        SemanticTypeKind::Reference, SemanticType(SemanticTypeKind::I32)),
+        nullptr});
+    EXPECT_TRUE(SemanticType(&first).ContainsReference());
+    EXPECT_TRUE(SemanticType(&second).ContainsReference());
+    second.fields.pop_back();
+    first.fields.push_back({"reference", SemanticType(
+        SemanticTypeKind::Reference, SemanticType(SemanticTypeKind::I32)),
+        nullptr});
+    EXPECT_TRUE(SemanticType(&first).ContainsReference());
+    EXPECT_TRUE(SemanticType(&second).ContainsReference());
+}
+
+TEST(SemanticTypeTests, FindsBorrowCarriersThroughRecursiveOwnedAggregates) {
+    StructureType first;
+    StructureType second;
+    first.validLayout = second.validLayout = true;
+    first.fields.push_back(
+        {"children",
+         SemanticType(SemanticTypeKind::OwnedSlice, SemanticType(&first)),
+         nullptr});
+    first.fields.push_back(
+        {"others",
+         SemanticType(SemanticTypeKind::OwnedSlice, SemanticType(&second)),
+         nullptr});
+    second.fields.push_back(
+        {"parents",
+         SemanticType(SemanticTypeKind::OwnedSlice, SemanticType(&first)),
+         nullptr});
+    EXPECT_FALSE(CanCarryBorrow(SemanticType(&first)));
+    EXPECT_FALSE(CanCarryBorrow(SemanticType(&second)));
+    second.fields.push_back(
+        {"callback", SemanticType(std::make_shared<CallableSignature>()),
+         nullptr});
+    EXPECT_TRUE(CanCarryBorrow(SemanticType(&first)));
+    EXPECT_TRUE(CanCarryBorrow(SemanticType(&second)));
+}
+
+TEST(SemanticInterfaceTests, RegistersInterfacesAndResolvesNominalRelations) {
     Analysis analysis = Analyze(R"(
-        decoration json;
-
-        @json(structure)
-        structure DefaultResponse {
-            i32 value;
-            @json("test") string testMe;
-            private string secret;
-        };
-
-        structure ExplicitResponse {
-            i32 ignored;
-            @json("value") i32 value;
-            @json("test") string testMe;
-            private string secret;
-        };
-
-        @json(structure)
-        structure EmptyObject {
-            private i32 internal;
-        };
-
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        error Writer::write(&self, string value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
+        interface Readable {};
+        interface Displayable << Readable {};
+        interface Serializable {};
+        structure Worker << Displayable, Serializable {};
+        enum State << Readable { Off, On, }
     )");
 
     ASSERT_FALSE(analysis.diagnostics.HasErrors());
-    ASSERT_GE(analysis.unit->Declarations().size(), 4u);
-    const auto& defaults = static_cast<const StructureDeclaration&>(
+    ASSERT_EQ(analysis.model.Interfaces().size(), 3);
+    ASSERT_EQ(analysis.model.Structures().size(), 1);
+    ASSERT_EQ(analysis.model.Enums().size(), 1);
+
+    const auto& readable = *analysis.model.Interfaces()[0];
+    const auto& displayable = *analysis.model.Interfaces()[1];
+    const auto& serializable = *analysis.model.Interfaces()[2];
+    EXPECT_EQ(readable.displayName, "Readable");
+    EXPECT_EQ(displayable.displayName, "Displayable");
+    ASSERT_EQ(displayable.parents.size(), 1);
+    EXPECT_EQ(displayable.parents[0].type, &readable);
+    EXPECT_EQ(displayable.parents[0].range.Length(),
+              std::string("Readable").size());
+    ASSERT_EQ(displayable.ancestors.size(), 1);
+    EXPECT_EQ(displayable.ancestors[0], &readable);
+
+    const auto& structure = *analysis.model.Structures().front();
+    ASSERT_EQ(structure.conformances.size(), 2);
+    EXPECT_EQ(structure.conformances[0].type, &displayable);
+    EXPECT_EQ(structure.conformances[1].type, &serializable);
+    EXPECT_LT(structure.conformances[0].range.start.offset,
+              structure.conformances[1].range.start.offset);
+    ASSERT_EQ(structure.conformanceClosure.size(), 3);
+    EXPECT_EQ(structure.conformanceClosure[0], &displayable);
+    EXPECT_EQ(structure.conformanceClosure[1], &readable);
+    EXPECT_EQ(structure.conformanceClosure[2], &serializable);
+
+    const auto& enumeration = *analysis.model.Enums().front();
+    ASSERT_EQ(enumeration.conformances.size(), 1);
+    EXPECT_EQ(enumeration.conformances[0].type, &readable);
+
+    const auto& syntax = static_cast<const InterfaceDeclaration&>(
         *analysis.unit->Declarations()[1]);
-    const JsonStructureMetadata* defaultMetadata =
-        analysis.model.JsonMetadataFor(defaults);
-    ASSERT_NE(defaultMetadata, nullptr);
-    EXPECT_EQ(defaultMetadata->mode, JsonDecorationMode::Default);
-    ASSERT_EQ(defaultMetadata->fields.size(), 2u);
-    EXPECT_EQ(defaultMetadata->fields[0].name, "value");
-    EXPECT_EQ(defaultMetadata->fields[1].name, "test");
-
-    const auto& explicitResponse = static_cast<const StructureDeclaration&>(
-        *analysis.unit->Declarations()[2]);
-    const JsonStructureMetadata* explicitMetadata =
-        analysis.model.JsonMetadataFor(explicitResponse);
-    ASSERT_NE(explicitMetadata, nullptr);
-    EXPECT_EQ(explicitMetadata->mode, JsonDecorationMode::Explicit);
-    ASSERT_EQ(explicitMetadata->fields.size(), 2u);
-    EXPECT_EQ(explicitMetadata->fields[0].name, "value");
-    EXPECT_EQ(explicitMetadata->fields[1].name, "test");
-
-    const auto& empty = static_cast<const StructureDeclaration&>(
-        *analysis.unit->Declarations()[3]);
-    const JsonStructureMetadata* emptyMetadata =
-        analysis.model.JsonMetadataFor(empty);
-    ASSERT_NE(emptyMetadata, nullptr);
-    EXPECT_EQ(emptyMetadata->mode, JsonDecorationMode::Default);
-    EXPECT_TRUE(emptyMetadata->fields.empty());
+    const Symbol* symbol = analysis.model.DeclaredSymbol(syntax);
+    ASSERT_NE(symbol, nullptr);
+    EXPECT_EQ(symbol->Kind(), SymbolKind::InterfaceType);
+    const auto* interfaceSymbol = dynamic_cast<const InterfaceSymbol*>(symbol);
+    ASSERT_NE(interfaceSymbol, nullptr);
+    EXPECT_EQ(interfaceSymbol->Interface(), &displayable);
+    EXPECT_EQ(symbol->Type().Kind(), SemanticTypeKind::Interface);
+    EXPECT_EQ(symbol->Type().Interface(), &displayable);
+    EXPECT_EQ(symbol->Type().Name(), "Displayable");
+    EXPECT_FALSE(
+        IsAssignable(symbol->Type(), SemanticType(SemanticTypeKind::None)));
 }
 
-TEST(SemanticTests, RejectsInvalidJsonDecorations) {
+TEST(SemanticInterfaceTests,
+     RejectsClosedVariadicShapesWithoutAUniqueForwardingTarget) {
     Analysis analysis = Analyze(R"(
-        decoration json;
-        decoration other;
+        interface Pack { i32 value(&const self, args...) virtual; };
+        structure Concrete << Pack {};
+        i32 target(&const Concrete value, i32 only) { return only; }
+        i32 Concrete::value(&const self, args...) override {
+            return target(self, args...);
+        }
+        i32 use(&const Pack value) { return value->value(); }
+    )");
 
-        @missing
-        structure UnknownDecoration { i32 value; };
+    const Diagnostic* diagnostic =
+        FindDiagnostic(analysis, DiagnosticCode::InvalidVariadic);
+    ASSERT_NE(diagnostic, nullptr);
+    EXPECT_NE(diagnostic->message.find("closed shape"), std::string::npos);
+}
 
-        @json(structure)
-        structure InvalidFields {
-            @json("secret") private string secret;
-            @json("same") i32 first;
-            @json("same") i32 second;
-            @json(structure) i32 invalidArgument;
+TEST(SemanticInterfaceTests, DiagnosesUnknownAndNonInterfaceParents) {
+    const std::string source = R"(
+        structure Concrete {};
+        interface UnknownParent << Missing {};
+        interface WrongParent << Concrete {};
+        structure WrongConformance << Concrete {};
+    )";
+    Analysis analysis = Analyze(source);
+
+    const Diagnostic* unknown =
+        FindDiagnostic(analysis, DiagnosticCode::UnknownType);
+    ASSERT_NE(unknown, nullptr);
+    EXPECT_EQ(unknown->message, "unknown interface 'Missing'");
+    EXPECT_EQ(unknown->range.Length(), std::string("Missing").size());
+    EXPECT_EQ(unknown->range.start.offset, source.find("Missing"));
+
+    std::size_t invalidInterfaces = 0;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        if (diagnostic.code == DiagnosticCode::InvalidInterface)
+            ++invalidInterfaces;
+    EXPECT_EQ(invalidInterfaces, 2);
+}
+
+TEST(SemanticInterfaceTests, DiagnosesDuplicateNominalRelations) {
+    Analysis analysis = Analyze(R"(
+        interface Parent {};
+        interface Child << Parent, Parent {};
+        structure Worker << Parent, Parent {};
+        enum State << Parent, Parent { Off, }
+    )");
+
+    std::size_t duplicates = 0;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        if (diagnostic.code == DiagnosticCode::DuplicateDeclaration &&
+            diagnostic.message.starts_with("duplicate interface"))
+            ++duplicates;
+    EXPECT_EQ(duplicates, 3);
+    ASSERT_EQ(analysis.model.Interfaces()[1]->parents.size(), 1);
+    ASSERT_EQ(analysis.model.Structures()[0]->conformances.size(), 1);
+    ASSERT_EQ(analysis.model.Enums()[0]->conformances.size(), 1);
+}
+
+TEST(SemanticInterfaceTests, DiagnosesDuplicateInterfaceDeclarations) {
+    const std::string source = R"(
+        interface Contract {};
+        interface Contract {};
+    )";
+    Analysis analysis = Analyze(source);
+
+    const Diagnostic* duplicate =
+        FindDiagnostic(analysis, DiagnosticCode::DuplicateDeclaration);
+    ASSERT_NE(duplicate, nullptr);
+    EXPECT_EQ(duplicate->message, "duplicate declaration of 'Contract'");
+    EXPECT_EQ(duplicate->range.start.offset, source.rfind("Contract"));
+    EXPECT_EQ(duplicate->range.Length(), std::string("Contract").size());
+}
+
+TEST(SemanticInterfaceTests, DiagnosesInterfaceInheritanceCycles) {
+    Analysis analysis = Analyze(R"(
+        interface First << Second {};
+        interface Second << Third {};
+        interface Third << First {};
+    )");
+
+    const Diagnostic* cycle =
+        FindDiagnostic(analysis, DiagnosticCode::InvalidInterface);
+    ASSERT_NE(cycle, nullptr);
+    EXPECT_NE(cycle->message.find("interface inheritance cycle"),
+              std::string::npos);
+    EXPECT_EQ(cycle->range.Length(), std::string("First").size());
+}
+
+TEST(SemanticInterfaceTests, DiagnosesSelfParentAtTheParentName) {
+    const std::string source = "interface Recursive << Recursive {};";
+    Analysis analysis = Analyze(source);
+
+    const Diagnostic* diagnostic =
+        FindDiagnostic(analysis, DiagnosticCode::InvalidInterface);
+    ASSERT_NE(diagnostic, nullptr);
+    EXPECT_EQ(diagnostic->message,
+              "interface 'Recursive' cannot inherit from itself");
+    EXPECT_EQ(diagnostic->range.start.offset, source.rfind("Recursive"));
+    EXPECT_EQ(diagnostic->range.Length(), std::string("Recursive").size());
+    ASSERT_EQ(analysis.model.Interfaces().size(), 1);
+    EXPECT_TRUE(analysis.model.Interfaces()[0]->parents.empty());
+}
+
+TEST(SemanticInterfaceTests, RejectsRelatedDirectInterfaces) {
+    Analysis analysis = Analyze(R"(
+        interface Root {};
+        interface Child << Root {};
+        interface InvalidInterface << Root, Child {};
+        structure InvalidStructure << Root, Child {};
+        enum InvalidEnum << Child, Root { Value, }
+    )");
+
+    std::vector<const Diagnostic*> diagnostics;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        if (diagnostic.code == DiagnosticCode::InvalidInterface &&
+            diagnostic.message.find("already extends") != std::string::npos)
+            diagnostics.push_back(&diagnostic);
+    ASSERT_EQ(diagnostics.size(), 3);
+    EXPECT_EQ(diagnostics[0]->message,
+              "interface 'Child' already extends 'Root' in interface "
+              "composition");
+    EXPECT_EQ(diagnostics[1]->message,
+              "interface 'Child' already extends 'Root' in structure "
+              "composition");
+    EXPECT_EQ(diagnostics[2]->message,
+              "interface 'Child' already extends 'Root' in enum composition");
+    EXPECT_EQ(diagnostics[0]->range.Length(), std::string("Child").size());
+    EXPECT_EQ(diagnostics[1]->range.Length(), std::string("Child").size());
+    EXPECT_EQ(diagnostics[2]->range.Length(), std::string("Root").size());
+}
+
+TEST(SemanticInterfaceTests, RejectsDiamondInterfaceComposition) {
+    Analysis analysis = Analyze(R"(
+        interface Root {};
+        interface Left << Root {};
+        interface Right << Root {};
+        interface Combined << Left, Right {};
+    )");
+
+    const Diagnostic* diagnostic =
+        FindDiagnostic(analysis, DiagnosticCode::InvalidInterface);
+    ASSERT_NE(diagnostic, nullptr);
+    EXPECT_EQ(diagnostic->message,
+              "interface composition has a diamond through 'Root'");
+    EXPECT_EQ(diagnostic->range.Length(), std::string("Right").size());
+}
+
+TEST(SemanticInterfaceTests, PreservesDeterministicAncestorOrder) {
+    Analysis analysis = Analyze(R"(
+        interface Root {};
+        interface Left << Root {};
+        interface Independent {};
+        interface Combined << Left, Independent {};
+        structure Worker << Combined {};
+    )");
+
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+    const auto& root = *analysis.model.Interfaces()[0];
+    const auto& left = *analysis.model.Interfaces()[1];
+    const auto& independent = *analysis.model.Interfaces()[2];
+    const auto& combined = *analysis.model.Interfaces()[3];
+    ASSERT_EQ(combined.ancestors.size(), 3);
+    EXPECT_EQ(combined.ancestors[0], &left);
+    EXPECT_EQ(combined.ancestors[1], &root);
+    EXPECT_EQ(combined.ancestors[2], &independent);
+    const auto& closure = analysis.model.Structures()[0]->conformanceClosure;
+    ASSERT_EQ(closure.size(), 4);
+    EXPECT_EQ(closure[0], &combined);
+    EXPECT_EQ(closure[1], &left);
+    EXPECT_EQ(closure[2], &root);
+    EXPECT_EQ(closure[3], &independent);
+}
+
+TEST(SemanticInterfaceTests, GenericStructuresMayConform) {
+    Analysis analysis = Analyze(R"(
+        interface Inspectable {};
+        structure Box<T> << Inspectable { T value; };
+        void consume(Box<i32> value) {}
+    )");
+
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+    ASSERT_EQ(analysis.model.Interfaces().size(), 1);
+    ASSERT_EQ(analysis.model.Structures().size(), 1);
+    const auto& box = *analysis.model.Structures()[0];
+    EXPECT_EQ(box.displayName, "Box<i32>");
+    ASSERT_EQ(box.conformances.size(), 1);
+    EXPECT_EQ(box.conformances[0].type, analysis.model.Interfaces()[0].get());
+    ASSERT_EQ(box.conformanceClosure.size(), 1);
+    EXPECT_EQ(box.conformanceClosure[0], analysis.model.Interfaces()[0].get());
+}
+
+TEST(SemanticInterfaceMethodTests,
+     BuildsVerticalContractsAndConcreteOverrides) {
+    Analysis analysis = Analyze(R"(
+        interface Requirement {
+            error run(&self) virtual;
+        };
+        interface Provided << Requirement {
+            error run(&self) default;
+        };
+        error Provided::run(&self) override { return none; }
+
+        interface Validated {
+            protected error validate(&const self) virtual;
+        };
+        structure Record << Provided, Validated {};
+        protected error Record::validate(&const self) override {
+            return none;
+        }
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_EQ(analysis.model.Interfaces().size(), 3);
+    const InterfaceType& provided = *analysis.model.Interfaces()[1];
+    ASSERT_EQ(provided.methods.size(), 1);
+    EXPECT_EQ(provided.methods[0]->category, MethodCategory::Default);
+    EXPECT_NE(provided.methods[0]->inherited, nullptr);
+    EXPECT_NE(provided.methods[0]->provider, nullptr);
+}
+
+TEST(SemanticInterfaceMethodTests,
+     ResolvesStructureLayoutsBeforeValidatingTupleResults) {
+    Analysis analysis = Analyze(R"(
+        export structure View {
+            string content;
+            i32 tests;
+        };
+        export structure Empty {};
+        export interface Application {
+            (View, error) view(&const self) virtual;
+            (Empty, error) empty(&const self) virtual;
+        };
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+    ASSERT_EQ(analysis.model.Structures().size(), 2);
+    EXPECT_TRUE(analysis.model.Structures()[0]->validLayout);
+    EXPECT_TRUE(analysis.model.Structures()[1]->validLayout);
+    ASSERT_EQ(analysis.model.Interfaces().size(), 1);
+    ASSERT_EQ(analysis.model.Interfaces()[0]->methods.size(), 2);
+    for (std::size_t index = 0; index < 2; ++index) {
+        const SemanticType& result =
+            analysis.model.Interfaces()[0]->methods[index]->result;
+        ASSERT_EQ(result.Kind(), SemanticTypeKind::Tuple);
+        ASSERT_EQ(result.Elements().size(), 2);
+        EXPECT_EQ(result.Elements()[0].Kind(), SemanticTypeKind::Structure);
+        EXPECT_EQ(result.Elements()[0].Structure(),
+                  analysis.model.Structures()[index].get());
+    }
+}
+
+TEST(SemanticInterfaceMethodTests, RequiresConcreteVirtualImplementations) {
+    const std::string source = R"(
+        interface Foo {
+            error bar(&self) virtual;
+        };
+        structure Bar << Foo {};
+    )";
+    Analysis analysis = Analyze(source);
+
+    const Diagnostic* diagnostic =
+        FindDiagnostic(analysis, DiagnosticCode::InvalidInterface);
+    ASSERT_NE(diagnostic, nullptr);
+    EXPECT_EQ(diagnostic->message,
+              "structure 'Bar' does not implement 'bar' required by "
+              "interface 'Foo'");
+    EXPECT_EQ(diagnostic->range.start.offset, source.find("Foo {}"));
+}
+
+TEST(SemanticInterfaceMethodTests, SeparatesKeysFromCompleteContracts) {
+    Analysis analysis = Analyze(R"(
+        interface Base {
+            error read(&const self) virtual;
+        };
+        interface ChangedResult << Base {
+            i32 read(&const self) virtual;
+        };
+        interface ChangedReceiver << Base {
+            error read(&self) virtual;
+        };
+    )");
+
+    std::size_t contractChanges = 0;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        if (diagnostic.code == DiagnosticCode::InvalidInterface &&
+            diagnostic.message.find("changes the inherited contract") !=
+                std::string::npos)
+            ++contractChanges;
+    EXPECT_EQ(contractChanges, 1);
+    ASSERT_EQ(analysis.model.Interfaces()[1]->methods.size(), 1);
+    EXPECT_EQ(analysis.model.Interfaces()[2]->methods.size(), 2);
+}
+
+TEST(SemanticInterfaceMethodTests, EnforcesCategoryTransitionsAndBodies) {
+    Analysis analysis = Analyze(R"(
+        interface Defaulted {
+            error run(&self) default;
+        };
+        error Defaulted::run(&self) { return none; }
+        interface Reabstracted << Defaulted {
+            error run(&self) virtual;
         };
 
-        @json(structure)
-        i32 invalidTarget() { return 0; }
-
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
+        interface Sealed << Defaulted {
+            error run(&self) final;
+        };
+        error Sealed::run(&self) override { return none; }
+        interface TooLate << Sealed {
+            error run(&self) default;
+        };
     )");
 
-    std::size_t invalidDecorations = 0;
-    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
-        if (diagnostic.code == DiagnosticCode::InvalidDecoration)
-            ++invalidDecorations;
-    EXPECT_GE(invalidDecorations, 5u);
+    bool regression = false;
+    bool sealed = false;
+    bool missingBody = false;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics()) {
+        regression |= diagnostic.message.find("cannot become virtual again") !=
+                      std::string::npos;
+        sealed |= diagnostic.message.find("cannot be redeclared") !=
+                  std::string::npos;
+        missingBody |= diagnostic.message.find("requires exactly one") !=
+                       std::string::npos;
+    }
+    EXPECT_TRUE(regression);
+    EXPECT_TRUE(sealed);
+    EXPECT_TRUE(missingBody);
 }
 
-TEST(SemanticTests, RejectsLegacyJsonStructureModes) {
+TEST(SemanticInterfaceMethodTests, RejectsHorizontalAndFinalOverrides) {
     Analysis analysis = Analyze(R"(
-        decoration json;
+        interface Left { error run(&self) virtual; };
+        interface Right { error run(&self) virtual; };
+        structure Ambiguous << Left, Right {};
 
-        @json
-        structure MissingTarget { i32 value; };
+        interface Sealed { error stop(&self) final; };
+        error Sealed::stop(&self) { return none; }
+        structure Concrete << Sealed {};
+        error Concrete::stop(&self) { return none; }
+    )");
 
-        @json(default)
-        structure LegacyDefault { i32 value; };
+    bool horizontal = false;
+    bool finalOverride = false;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics()) {
+        horizontal |= diagnostic.message.find("conflicting method 'run'") !=
+                      std::string::npos;
+        finalOverride |= diagnostic.message.find("cannot be overridden") !=
+                         std::string::npos;
+    }
+    EXPECT_TRUE(horizontal);
+    EXPECT_TRUE(finalOverride);
+}
 
-        @json(explicit)
-        structure LegacyExplicit { @json("value") i32 value; };
+TEST(SemanticInterfaceCallTests,
+     ResolvesInterfaceOverloadsAndPrefersExactReceiverConstness) {
+    Analysis analysis = Analyze(R"(
+        interface Value {
+            i32 get(&self) virtual;
+            i32 get(&const self) virtual;
+        };
 
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
+        i32 readMutable(&Value value) { return value->get(); }
+        i32 readConst(&const Value value) { return value->get(); }
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+
+    const auto resolvedCall = [&](std::size_t declaration) {
+        const auto& function = FunctionAt(analysis, declaration);
+        const auto& returned = static_cast<const ReturnStatement&>(
+            *function.Body().Statements().front());
+        const auto& call =
+            static_cast<const MemberCallExpression&>(*returned.Value());
+        return analysis.model.InterfaceMethodFor(call);
+    };
+
+    const MethodContract* mutableCall = resolvedCall(1);
+    const MethodContract* constCall = resolvedCall(2);
+    ASSERT_NE(mutableCall, nullptr);
+    ASSERT_NE(constCall, nullptr);
+    EXPECT_EQ(mutableCall->key.receiver, MethodReceiverKind::Reference);
+    EXPECT_EQ(constCall->key.receiver, MethodReceiverKind::ConstReference);
+}
+
+TEST(SemanticInterfaceCallTests,
+     DiagnosesMethodCallsOnInterfaceValuesWithoutCrashing) {
+    Analysis analysis = Analyze(R"(
+        interface Readable {
+            i32 read(&self) virtual;
+        };
+        structure Reader << Readable {};
+        i32 Reader::read(&self) override { return 42; }
+        Readable make() { return Reader::init(); }
+        i32 use() {
+            reader := make();
+            return reader.read();
         }
     )");
 
-    std::size_t invalidDecorations = 0;
+    bool invalidReceiver = false;
     for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
-        if (diagnostic.code == DiagnosticCode::InvalidDecoration)
-            ++invalidDecorations;
-    EXPECT_GE(invalidDecorations, 3u);
+        invalidReceiver |=
+            diagnostic.code == DiagnosticCode::InvalidInterface &&
+            diagnostic.message ==
+                "interface methods require a checked-reference receiver";
+    EXPECT_TRUE(invalidReceiver);
+    EXPECT_NE(FindErrorDiagnostic(analysis, DiagnosticCode::InvalidReturnType),
+              nullptr);
 }
 
-TEST(SemanticTests, RejectsDecorationsWithoutCompilerCounterparts) {
+TEST(SemanticInterfaceCallTests, EnforcesProtectedInterfaceLineages) {
+    Analysis analysis = Analyze(R"(
+        interface Validated {
+            protected error validate(&const self) virtual;
+            error run(&const self) default;
+        };
+        error Validated::run(&const self) {
+            return self->validate();
+        }
+
+        interface Child << Validated {
+            error child(&const self) default;
+        };
+        error Child::child(&const self) {
+            return self->validate();
+        }
+
+        structure Record << Child {};
+        protected error Record::validate(&const self) override {
+            return none;
+        }
+        error Record::internal(&const self) {
+            return self->validate();
+        }
+
+        error outsider(&const Validated value) {
+            return value->validate();
+        }
+
+        error concreteOutsider(&const Record value) {
+            return value->validate();
+        }
+
+        enum State << Validated { default Unknown, }
+        protected error State::validate(&const self) override {
+            return none;
+        }
+        error State::internal(&const self) {
+            return self->validate();
+        }
+        error enumOutsider(&const State value) {
+            return value->validate();
+        }
+
+        structure Stranger {};
+        error Stranger::probe(&const self, &const Validated value) {
+            return value->validate();
+        }
+    )");
+
+    std::size_t protectedErrors = 0;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics()) {
+        if (diagnostic.code == DiagnosticCode::PrivateAccess &&
+            diagnostic.message == "method 'validate' is protected") {
+            ++protectedErrors;
+            continue;
+        }
+        ADD_FAILURE() << diagnostic.message;
+    }
+    EXPECT_EQ(protectedErrors, 4);
+}
+
+TEST(SemanticInterfaceConversionTests,
+     ConvertsConcreteAndChildReferencesOnlyInTypedContexts) {
+    Analysis analysis = Analyze(R"(
+        interface Parent {};
+        interface Child << Parent {};
+        structure Concrete << Child {};
+
+        i32 exact(&const Concrete value) { return 1; }
+        i32 exact(&const Parent value) { return 2; }
+        void consume(&const Parent value) {}
+        &const Parent returnView(&const Concrete value) <-value {
+            return value;
+        }
+        void contexts(&Concrete value, &Child child) {
+            &const Parent initialized = value;
+            initialized = child;
+            consume(value);
+            if exact(value) != 1 {}
+        }
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+}
+
+TEST(SemanticInterfaceConversionTests,
+     RejectsConstWideningAndAmbiguousIndependentInterfaces) {
+    Analysis analysis = Analyze(R"(
+        interface Left {};
+        interface Right {};
+        structure Both << Left, Right {};
+        void choose(&Left value) {}
+        void choose(&Right value) {}
+        void mutableOnly(&Left value) {}
+        void invalid(&const Both value, &Both both) {
+            mutableOnly(value);
+            choose(both);
+        }
+    )");
+
+    bool constError = false;
+    bool ambiguity = false;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics()) {
+        constError |=
+            diagnostic.message.find("no overload of 'mutableOnly'") !=
+                std::string::npos ||
+            diagnostic.message.find("argument 1") != std::string::npos;
+        ambiguity |= diagnostic.message.find(
+                         "ambiguous overload of 'choose'") != std::string::npos;
+    }
+    EXPECT_TRUE(constError);
+    EXPECT_TRUE(ambiguity);
+}
+
+TEST(SemanticInterfaceConversionTests, FoldsNominalInterfaceIsofStatically) {
+    Analysis analysis = Analyze(R"(
+        interface Parent {};
+        interface Child << Parent {};
+        interface Other {};
+        structure Concrete << Child, Other {};
+        bool concreteParent(Concrete value) { return value.isof<Parent>; }
+        bool concreteOther(Concrete value) { return value.isof<Other>; }
+        bool childParent(&Child value) { return value.isof<Parent>; }
+        bool erasedOther(&Child value) { return value.isof<Other>; }
+    )");
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+
+    const auto result = [&](std::size_t declaration) {
+        const auto& function = FunctionAt(analysis, declaration);
+        const auto& returned = static_cast<const ReturnStatement&>(
+            *function.Body().Statements().front());
+        return static_cast<const IsOfExpression&>(*returned.Value()).Result();
+    };
+    EXPECT_TRUE(result(4));
+    EXPECT_TRUE(result(5));
+    EXPECT_TRUE(result(6));
+    EXPECT_FALSE(result(7));
+}
+
+TEST(SemanticInterfaceProviderCallTests,
+     ResolvesTransitiveQualifiedProvidersInsideOverrides) {
+    Analysis analysis = Analyze(R"(
+        interface Base {
+            protected i32 run(&const self) default;
+        };
+        protected i32 Base::run(&const self) { return 10; }
+        interface Middle << Base {
+            protected i32 run(&const self) default;
+        };
+        protected i32 Middle::run(&const self) override {
+            return Base::run(self) + 1;
+        }
+        interface Leaf << Middle {
+            protected i32 run(&const self) final;
+        };
+        protected i32 Leaf::run(&const self) override {
+            return Middle::run(self) + 1;
+        }
+        structure Concrete << Leaf {};
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+
+    const auto& middleBody = FunctionAt(analysis, 3);
+    const auto& returned = static_cast<const ReturnStatement&>(
+        *middleBody.Body().Statements().front());
+    const auto& binary =
+        static_cast<const BinaryExpression&>(*returned.Value());
+    const auto& call = static_cast<const MemberCallExpression&>(binary.Left());
+    EXPECT_TRUE(analysis.model.IsQualifiedInterfaceProviderCall(call));
+    ASSERT_NE(analysis.model.MethodFor(call), nullptr);
+    EXPECT_EQ(analysis.model.MethodFor(call)->InterfaceOwner()->displayName,
+              "Base");
+}
+
+TEST(SemanticInterfaceProviderCallTests,
+     DiagnosesMissingProvidersAndWrongLineages) {
+    Analysis analysis = Analyze(R"(
+        interface VirtualOnly { i32 run(&const self) virtual; };
+        interface Other { i32 run(&const self) default; };
+        i32 Other::run(&const self) { return 1; }
+        structure Concrete << VirtualOnly {};
+        i32 Concrete::run(&const self) override {
+            return Other::run(self);
+        }
+        i32 outsider(&const Other value) { return Other::run(value); }
+        i32 missing(&const VirtualOnly value) {
+            return VirtualOnly::run(value);
+        }
+    )");
+
+    bool wrongLineage = false;
+    bool missing = false;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics()) {
+        wrongLineage |=
+            diagnostic.message.find("same method lineage") != std::string::npos;
+        missing |=
+            diagnostic.message.find("does not exist") != std::string::npos;
+    }
+    EXPECT_TRUE(wrongLineage);
+    EXPECT_TRUE(missing);
+}
+
+TEST(SemanticInterfaceProviderCallTests,
+     RanksReceiverAndParameterOverloadsBeforeValidatingLineage) {
+    Analysis analysis = Analyze(R"(
+        interface Base {
+            i32 read(&self) default;
+            i32 read(&const self) default;
+            i32 choose(&const self, i32 value) default;
+            i32 choose(&const self, i64 value) default;
+            i32 contextual(&const self, u8 value) default;
+        };
+        i32 Base::read(&self) { return 1; }
+        i32 Base::read(&const self) { return 2; }
+        i32 Base::choose(&const self, i32 value) { return value; }
+        i32 Base::choose(&const self, i64 value) { return value.cast<i32>; }
+        i32 Base::contextual(&const self, u8 value) { return value.cast<i32>; }
+        interface Child << Base {
+            i32 read(&self) default;
+            i32 read(&const self) default;
+            i32 choose(&const self, i32 value) default;
+            i32 choose(&const self, i64 value) default;
+            i32 contextual(&const self, u8 value) default;
+        };
+        i32 Child::read(&self) override { return Base::read(self); }
+        i32 Child::read(&const self) override { return Base::read(self); }
+        i32 Child::choose(&const self, i32 value) override {
+            return Base::choose(self, value);
+        }
+        i32 Child::choose(&const self, i64 value) override {
+            return Base::choose(self, value);
+        }
+        i32 Child::contextual(&const self, u8 value) override {
+            return Base::contextual(self, 7);
+        }
+        structure Concrete << Child {};
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+}
+
+TEST(SemanticInterfaceProviderCallTests,
+     KeepsTrulyEquivalentQualifiedProvidersAmbiguous) {
+    Analysis analysis = Analyze(R"(
+        interface Left {};
+        interface Right {};
+        structure Both << Left, Right {};
+        interface Base {
+            i32 select(&const self, &const Left value) default;
+            i32 select(&const self, &const Right value) default;
+            i32 probe(&const self, &const Both value) default;
+        };
+        i32 Base::select(&const self, &const Left value) { return 1; }
+        i32 Base::select(&const self, &const Right value) { return 2; }
+        i32 Base::probe(&const self, &const Both value) { return 0; }
+        interface Child << Base {
+            i32 probe(&const self, &const Both value) final;
+        };
+        i32 Child::probe(&const self, &const Both value) override {
+            return Base::select(self, value);
+        }
+        structure Concrete << Child {};
+    )");
+
+    const auto& diagnostics = analysis.diagnostics.Diagnostics();
+    EXPECT_TRUE(std::any_of(
+        diagnostics.begin(), diagnostics.end(),
+        [](const Diagnostic& diagnostic) {
+            return diagnostic.message.find("ambiguous") != std::string::npos &&
+                   diagnostic.message.find("Base::select") != std::string::npos;
+        }));
+}
+
+TEST(SemanticInterfaceCallTests, RejectsUseAfterVariadicPackMove) {
+    Analysis analysis = Analyze(R"(
+        interface Sink { i32 take(&const self, values...) virtual; };
+        structure Owner { i32 value; };
+        void Owner::tear(&self) override {}
+        structure Concrete << Sink {};
+        i32 target(&const Concrete value, Owner owner) { return owner.value; }
+        i32 Concrete::take(&const self, values...) override {
+            return target(self, values...);
+        }
+        i32 invalid(&const Sink sink, Owner owner) {
+            sink->take(owner);
+            return owner.value;
+        }
+    )");
+
+    EXPECT_TRUE(analysis.diagnostics.HasErrors());
+    const auto& diagnostics = analysis.diagnostics.Diagnostics();
+    EXPECT_TRUE(std::any_of(diagnostics.begin(), diagnostics.end(),
+                            [](const Diagnostic& diagnostic) {
+                                return diagnostic.message.find("moved") !=
+                                       std::string::npos;
+                            }));
+}
+
+TEST(SemanticTests, RejectsDecorationsWithoutApplicationContracts) {
     Analysis analysis = Analyze(R"(
         decoration bobby;
 
@@ -239,7 +933,7 @@ TEST(SemanticTests, RejectsDecorationsWithoutCompilerCounterparts) {
     std::size_t invalidDecorations = 0;
     for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
         if (diagnostic.code == DiagnosticCode::InvalidDecoration &&
-            diagnostic.message.find("no compiler implementation") !=
+            diagnostic.message.find("requires a typed application contract") !=
                 std::string::npos)
             ++invalidDecorations;
     EXPECT_EQ(invalidDecorations, 2u);
@@ -247,353 +941,23 @@ TEST(SemanticTests, RejectsDecorationsWithoutCompilerCounterparts) {
 
 TEST(SemanticTests, PreservesDecorationsOnGenericSpecializations) {
     Analysis analysis = Analyze(R"(
-        decoration json;
-
-        @json(structure)
-        structure Box<T> {
+        decoration json {
+            application(structure) target structure;
+            application(stringv name) target structure::field;
+        };
+        @json(structure) structure Box<T> {
             @json("item") T value;
             private i32 internal;
         };
-
         void use(Box<i32> value) {}
-
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
     )");
-
     ASSERT_FALSE(analysis.diagnostics.HasErrors());
-    const JsonStructureMetadata* metadata = nullptr;
-    for (const auto& declaration : analysis.unit->Declarations()) {
-        if (declaration->Kind() != AstNodeKind::StructureDeclaration) continue;
-        const auto& structure =
-            static_cast<const StructureDeclaration&>(*declaration);
-        metadata = analysis.model.JsonMetadataFor(structure);
-        if (metadata) break;
-    }
-    ASSERT_NE(metadata, nullptr);
-    ASSERT_EQ(metadata->fields.size(), 1u);
-    EXPECT_EQ(metadata->fields[0].name, "item");
-}
-
-TEST(SemanticTests, GeneratesJsonWritersForEveryDecoratedStructure) {
-    Analysis analysis = Analyze(R"(
-        decoration json;
-
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        error Writer::write(&self, string value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-
-        @json(structure)
-        structure Inner { i32 value; };
-
-        @json(structure)
-        structure Outer {
-            Inner inner;
-            @json("label") string text;
-            private i32 hidden;
-        };
-
-        structure Explicit { @json("value") i32 value; };
-
-        @json(structure)
-        structure Empty { private i32 hidden; };
-    )");
-
-    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-
-    std::unordered_map<std::string, const FunctionDeclaration*> writers;
-    std::unordered_map<std::string, const FunctionDeclaration*> facades;
-    for (const auto& function : analysis.model.GeneratedFunctions())
-        if (function->Name() == "writeJson")
-            writers.emplace(function->Owner(), function.get());
-        else if (function->Name() == "json")
-            facades.emplace(function->Owner(), function.get());
-
-    ASSERT_EQ(writers.size(), 4u);
-    ASSERT_EQ(facades.size(), 4u);
-    ASSERT_TRUE(writers.contains("Inner"));
-    ASSERT_TRUE(writers.contains("Outer"));
-    ASSERT_TRUE(writers.contains("Explicit"));
-    ASSERT_TRUE(writers.contains("Empty"));
-    ASSERT_TRUE(facades.contains("Inner"));
-    ASSERT_TRUE(facades.contains("Outer"));
-    ASSERT_TRUE(facades.contains("Explicit"));
-    ASSERT_TRUE(facades.contains("Empty"));
-    EXPECT_EQ(writers.at("Inner")->Body().Statements().size(), 7u);
-    EXPECT_EQ(writers.at("Outer")->Body().Statements().size(), 11u);
-    EXPECT_EQ(writers.at("Explicit")->Body().Statements().size(), 7u);
-    EXPECT_EQ(writers.at("Empty")->Body().Statements().size(), 3u);
-}
-
-TEST(SemanticTests, GeneratesJsonReadersForEveryDecoratedStructure) {
-    Analysis analysis = Analyze(R"(
-        decoration json;
-
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        error Writer::write(&self, string value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-
-        structure Reader {};
-        Reader Reader::init([]const u8 source) override {
-            return build Reader {};
-        }
-        error Reader::beginObject(&self) { return none; }
-        (bool, error) Reader::nextObjectField(&self) {
-            return (false, none);
-        }
-        bool Reader::keyIs(&const self, stringv expected) { return false; }
-        error Reader::read(&self, &i32 output) { return none; }
-        (string, error) Reader::readString(&self) { return ("", none); }
-        error Reader::skipValue(&self) { return none; }
-        error Reader::finish(&self) { return none; }
-
-        @json(structure)
-        structure Inner { i32 value; };
-
-        @json(structure)
-        structure Outer { Inner inner; string name; };
-
-        structure Explicit { @json("value") i32 value; };
-
-        @json(structure)
-        structure Empty { private i32 hidden; };
-    )");
-
-    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
-        ADD_FAILURE() << diagnostic.message;
-
-    std::unordered_map<std::string, const FunctionDeclaration*> readers;
-    std::unordered_map<std::string, const FunctionDeclaration*> factories;
-    for (const auto& function : analysis.model.GeneratedFunctions())
-        if (function->Name() == "readJson")
-            readers.emplace(function->Owner(), function.get());
-        else if (function->Name() == "fromJson")
-            factories.emplace(function->Owner(), function.get());
-
-    ASSERT_EQ(readers.size(), 4u);
-    ASSERT_EQ(factories.size(), 4u);
-    EXPECT_TRUE(readers.contains("Inner"));
-    EXPECT_TRUE(readers.contains("Outer"));
-    EXPECT_TRUE(readers.contains("Explicit"));
-    EXPECT_TRUE(readers.contains("Empty"));
-    EXPECT_TRUE(factories.contains("Inner"));
-    EXPECT_TRUE(factories.contains("Outer"));
-    EXPECT_TRUE(factories.contains("Explicit"));
-    EXPECT_TRUE(factories.contains("Empty"));
-}
-
-TEST(SemanticTests, AllowsExactJsonReaderOverridesAndRejectsBadOnes) {
-    const std::string prelude = R"(
-        decoration json;
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-        structure Reader {};
-        Reader Reader::init([]const u8 source) override {
-            return build Reader {};
-        }
-        error Reader::beginObject(&self) { return none; }
-        (bool, error) Reader::nextObjectField(&self) {
-            return (false, none);
-        }
-        bool Reader::keyIs(&const self, stringv expected) { return false; }
-        error Reader::read(&self, &i32 output) { return none; }
-        error Reader::skipValue(&self) { return none; }
-        error Reader::finish(&self) { return none; }
-    )";
-
-    Analysis valid = Analyze(prelude + R"(
-        @json(structure)
-        structure Response { i32 value; };
-        error Response::readJson(&self, &Reader reader) override {
-            return none;
-        }
-        (Response, error) Response::fromJson([]const u8 source) override {
-            return (Response::init(), none);
-        }
-    )");
-    ASSERT_FALSE(valid.diagnostics.HasErrors());
-    for (const auto& function : valid.model.GeneratedFunctions()) {
-        EXPECT_FALSE(function->Name() == "readJson" &&
-                     function->Owner() == "Response");
-        EXPECT_FALSE(function->Name() == "fromJson" &&
-                     function->Owner() == "Response");
-    }
-
-    Analysis invalid = Analyze(prelude + R"(
-        @json(structure)
-        structure Response { i32 value; };
-        error Response::readJson(&const self, &Reader reader) override {
-            return none;
-        }
-    )");
-    EXPECT_NE(FindDiagnostic(invalid, DiagnosticCode::InvalidDecoration),
-              nullptr);
-}
-
-TEST(SemanticTests, AllowsExactJsonWriterOverrideAndRejectsBadOverrides) {
-    const std::string prelude = R"(
-        decoration json;
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-    )";
-
-    Analysis valid = Analyze(prelude + R"(
-        @json(structure)
-        structure Response { i32 value; };
-        error Response::writeJson(&const self, &Writer writer) override {
-            return none;
-        }
-    )");
-    ASSERT_FALSE(valid.diagnostics.HasErrors());
-    for (const auto& function : valid.model.GeneratedFunctions())
-        EXPECT_FALSE(function->Name() == "writeJson" &&
-                     function->Owner() == "Response");
-
-    Analysis invalid = Analyze(prelude + R"(
-        @json(structure)
-        structure Response { i32 value; };
-        error Response::writeJson(&self, &Writer writer) override {
-            return none;
-        }
-    )");
-    EXPECT_NE(FindDiagnostic(invalid, DiagnosticCode::InvalidDecoration),
-              nullptr);
-}
-
-TEST(SemanticTests, RejectsJsonFieldsWithoutAWriterRepresentation) {
-    Analysis analysis = Analyze(R"(
-        decoration json;
-        structure Writer {};
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-
-        @json(structure)
-        structure Response { [2]i32 values; };
-    )");
-
-    const Diagnostic* diagnostic =
-        FindDiagnostic(analysis, DiagnosticCode::InvalidDecoration);
-    ASSERT_NE(diagnostic, nullptr);
-    EXPECT_NE(diagnostic->message.find("is not JSON serializable"),
-              std::string::npos);
-}
-
-TEST(SemanticTests, RejectsBorrowedStringViewsForJsonReading) {
-    Analysis analysis = Analyze(R"(
-        decoration json;
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::write(&self, stringv value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-        structure Reader {};
-        Reader Reader::init([]const u8 source) override {
-            return build Reader {};
-        }
-        error Reader::beginObject(&self) { return none; }
-        (bool, error) Reader::nextObjectField(&self) {
-            return (false, none);
-        }
-        bool Reader::keyIs(&const self, stringv expected) { return false; }
-        error Reader::skipValue(&self) { return none; }
-        error Reader::finish(&self) { return none; }
-
-        @json(structure)
-        structure Response { stringv borrowed; };
-    )");
-
-    const Diagnostic* diagnostic =
-        FindDiagnostic(analysis, DiagnosticCode::InvalidDecoration);
-    ASSERT_NE(diagnostic, nullptr);
-    EXPECT_NE(diagnostic->message.find("cannot be JSON deserialized"),
-              std::string::npos);
-}
-
-TEST(SemanticTests, RejectsBorrowedSlicesForJsonReadingPrecisely) {
-    Analysis analysis = Analyze(R"(
-        decoration json;
-        structure Writer {};
-        Writer Writer::init() override { return build Writer {}; }
-        error Writer::beginObject(&self) { return none; }
-        error Writer::endObject(&self) { return none; }
-        error Writer::key(&self, stringv name) { return none; }
-        error Writer::beginArray(&self) { return none; }
-        error Writer::endArray(&self) { return none; }
-        error Writer::write(&self, i32 value) { return none; }
-        (own []u8, error) Writer::finish(&const self) {
-            return new<own []u8>(0);
-        }
-        structure Reader {};
-        Reader Reader::init([]const u8 source) override {
-            return build Reader {};
-        }
-        error Reader::beginObject(&self) { return none; }
-        (bool, error) Reader::nextObjectField(&self) {
-            return (false, none);
-        }
-        bool Reader::keyIs(&const self, stringv expected) { return false; }
-        error Reader::beginArray(&self) { return none; }
-        (bool, error) Reader::nextArrayElement(&self) {
-            return (false, none);
-        }
-        error Reader::skipValue(&self) { return none; }
-        error Reader::finish(&self) { return none; }
-
-        @json(structure)
-        structure Response { []const i32 borrowed; };
-    )");
-
-    const Diagnostic* diagnostic = nullptr;
-    for (const Diagnostic& candidate : analysis.diagnostics.Diagnostics())
-        if (candidate.code == DiagnosticCode::InvalidDecoration &&
-            candidate.message.find("field 'borrowed'") != std::string::npos &&
-            candidate.message.find("does not own its decoded value") !=
-                std::string::npos) {
-            diagnostic = &candidate;
-            break;
-        }
-    ASSERT_NE(diagnostic, nullptr);
+    ASSERT_EQ(analysis.model.Decorations().size(), 2u);
+    const auto& field = analysis.model.Decorations()[1];
+    EXPECT_EQ(field.application->arguments[0].value, "item");
+    ASSERT_EQ(field.target->Kind(), AstNodeKind::StructureField);
+    const auto& syntax = static_cast<const flecha::core::StructureField&>(*field.target);
+    EXPECT_EQ(syntax.Name(), "value");
 }
 
 TEST(SemanticTests, AcceptsTrailingDefaultArgumentsAtDirectCallsAndMethods) {
@@ -958,6 +1322,59 @@ TEST(SemanticCallableTests, ResolvesOnceCallableIdentityAndCompatibility) {
     EXPECT_NE(reusableType, onceType);
     EXPECT_TRUE(IsAssignable(onceType, reusableType));
     EXPECT_FALSE(IsAssignable(reusableType, onceType));
+    EXPECT_TRUE(IsAssignable(onceType, SemanticType(SemanticTypeKind::None)));
+    EXPECT_FALSE(
+        IsAssignable(reusableType, SemanticType(SemanticTypeKind::None)));
+    EXPECT_TRUE(onceType.IsZeroable());
+    EXPECT_TRUE(onceType.IsTriviallyZeroable());
+    EXPECT_FALSE(reusableType.IsZeroable());
+    EXPECT_FALSE(reusableType.IsTriviallyZeroable());
+}
+
+TEST(SemanticCallableTests, AllowsEmptyOnceCallablesAndReinitialization) {
+    Analysis result = Analyze(R"(
+        once func Action() => (i32);
+        structure Handler { Action action; };
+        i32 answer() { return 42; }
+        Action choose(bool enabled) {
+            if enabled { return answer; }
+            return none;
+        }
+        i32 main() {
+            Action omitted;
+            if omitted != none { return 4; }
+            Handler handler = none;
+            if handler.action != none { return 5; }
+            Action action = none;
+            if action != none { return 1; }
+            if action === none or none === action { return 2; }
+            action = choose(true);
+            if action == none { return 3; }
+            return action();
+        }
+    )");
+
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_FALSE(result.diagnostics.HasErrors());
+}
+
+TEST(SemanticCallableTests, RejectsNoneForReusableCallables) {
+    Analysis initialization = Analyze(R"(
+        func Action() => ();
+        void main() { Action action = none; }
+    )");
+    EXPECT_NE(
+        FindErrorDiagnostic(initialization, DiagnosticCode::IncompatibleType),
+        nullptr);
+
+    Analysis comparison = Analyze(R"(
+        func Action() => ();
+        void run() {}
+        void main() { Action action = run; if action == none {} }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(comparison, DiagnosticCode::InvalidOperand),
+              nullptr);
 }
 
 TEST(SemanticCallableTests, ConsumesOnceCallablesAndOwnedCaptures) {
@@ -2110,6 +2527,55 @@ TEST(SemanticCallableTests, PreservesBorrowOriginsThroughTupleResults) {
     EXPECT_NE(
         FindErrorDiagnostic(nested, DiagnosticCode::InvalidBorrowContract),
         nullptr);
+}
+
+TEST(SemanticCallableTests,
+     RejectsBorrowEscapesAcrossRepeatedTupleReturnBoundaries) {
+    const std::string declarations = R"(
+        func Reader() => (i32);
+        structure Wrapper { Reader input; };
+        (Wrapper, error) inner(Reader source) <- source {
+            return (build Wrapper { self.input = source; }, none);
+        }
+    )";
+
+    Analysis missingOuterContract = Analyze(declarations + R"(
+        (Wrapper, error) outer(Reader source) {
+            return inner(source);
+        }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(missingOuterContract,
+                                  DiagnosticCode::InvalidBorrowContract),
+              nullptr);
+
+    Analysis localEscape = Analyze(declarations + R"(
+        (Wrapper, error) outer(Reader source) <- source {
+            return inner(source);
+        }
+        (Wrapper, error) make() {
+            i32 local = 42;
+            Reader reader = [&const local]() => { return local; };
+            return outer(reader);
+        }
+    )");
+    EXPECT_NE(
+        FindErrorDiagnostic(localEscape, DiagnosticCode::InvalidBorrowContract),
+        nullptr);
+
+    Analysis conflict = Analyze(declarations + R"(
+        (Wrapper, error) outer(Reader source) <- source {
+            return inner(source);
+        }
+        i32 use() {
+            i32 value = 42;
+            Reader reader = [&const value]() => { return value; };
+            wrapper, failure := outer(reader);
+            value = 7;
+            return (wrapper.input)();
+        }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(conflict, DiagnosticCode::BorrowConflict),
+              nullptr);
 }
 
 TEST(SemanticCallableTests, EnforcesAnonymousFunctionPointerSafety) {
@@ -4350,6 +4816,48 @@ TEST(SemanticArrayTests, InfersElementsAndPreservesLengthInTypeIdentity) {
     EXPECT_FALSE(IsAssignable(first, second));
     EXPECT_TRUE(IsAssignable(first, first.WithConst()));
     EXPECT_FALSE(CanExplicitlyCast(first, first));
+}
+
+TEST(SemanticArrayTests, ResolvesNamedModuleConstantLengths) {
+    Analysis analysis = Analyze(R"(
+        usize length() {
+            [INPUT_BUFFER_SIZE]u8 input = [7; INPUT_BUFFER_SIZE];
+            return input.len();
+        }
+        const usize INPUT_BUFFER_SIZE = 4;
+        structure Buffer { [INPUT_BUFFER_SIZE]u8 data; };
+    )");
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+    const auto& function = static_cast<const FunctionDeclaration&>(
+        *analysis.unit->Declarations()[0]);
+    const auto& input = VariableAt(function, 0);
+    const Symbol* symbol = analysis.model.DeclaredSymbol(input);
+    ASSERT_NE(symbol, nullptr);
+    EXPECT_EQ(symbol->Type().Name(), "[4]u8");
+    ASSERT_NE(input.Initializer(), nullptr);
+    EXPECT_EQ(analysis.model.TypeOf(*input.Initializer()).Name(), "[4]u8");
+    const auto& buffer = static_cast<const StructureDeclaration&>(
+        *analysis.unit->Declarations()[2]);
+    const Symbol* bufferSymbol = analysis.model.DeclaredSymbol(buffer);
+    ASSERT_NE(bufferSymbol, nullptr);
+    ASSERT_EQ(bufferSymbol->Type().Structure()->fields.size(), 1u);
+    EXPECT_EQ(bufferSymbol->Type().Structure()->fields[0].type.Name(),
+              "[4]u8");
+}
+
+TEST(SemanticArrayTests, RejectsInvalidNamedModuleConstantLengths) {
+    for (const std::string& source : {
+             "const bool SIZE = true; void f() { [SIZE]u8 a = none; }",
+             "const i32 SIZE = -1; void f() { [SIZE]u8 a = none; }",
+             "void f(usize size) { [size]u8 a = none; }",
+         }) {
+        SCOPED_TRACE(source);
+        const Diagnostic* diagnostic =
+            FindDiagnostic(Analyze(source), DiagnosticCode::InvalidArrayLength);
+        ASSERT_NE(diagnostic, nullptr);
+    }
 }
 
 TEST(SemanticArrayTests,
@@ -7061,6 +7569,126 @@ TEST(SemanticMemoryTests, OwningSlicesAreSafeManagedMoveOnlyBuffers) {
                     .diagnostics.HasErrors());
 }
 
+TEST(SemanticMemoryTests, OwningSliceAppendRequiresWritableOwners) {
+    Analysis valid = Analyze(R"(
+        void f!() {
+            values := new<own []i32>!(2);
+            values.clear();
+            if values.capacity() != 2 { return; }
+            first := values.append(0);
+            second := values.append(42);
+            child := new<own []i32>!(1);
+            children := new<own []own []i32>!(1);
+            children.clear();
+            moved := children.append(child);
+            child.len();
+        }
+    )");
+    for (const auto& diagnostic : valid.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_FALSE(valid.diagnostics.HasErrors());
+
+    EXPECT_TRUE(Analyze("void f([]i32 values) { values.append(1); }")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze("void f!() { const own []i32 values = "
+                        "new<own []i32>!(1); values.clear(); }")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze("void f!() { values := new<own []const i32>!(1); "
+                        "values.append(1); }")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze("void f!() { values := new<own []i32>!(1); "
+                        "values.append(); }")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze("void f!() { values := new<own []i32>!(1); "
+                        "values.append(\"wrong\"); }")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze(R"(
+        void f!() {
+            values := new<own []own []i32>!(1);
+            values.clear();
+            values.append(new<own []i32>!(1));
+        }
+    )")
+                    .diagnostics.HasErrors());
+}
+
+TEST(SemanticMemoryTests, OwningSliceMutationConflictsWithLiveViews) {
+    EXPECT_TRUE(Analyze(R"(
+        void f!() {
+            values := new<own []i32>!(2);
+            view := values[:];
+            values.clear();
+            view.len();
+        }
+    )")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze(R"(
+        void f!() {
+            values := new<own []i32>!(2);
+            values.clear();
+            view := values[:];
+            values.append(1);
+            view.len();
+        }
+    )")
+                    .diagnostics.HasErrors());
+}
+
+TEST(SemanticMemoryTests, BorrowsOwningSlicesWithoutTransferringOwnership) {
+    Analysis valid = Analyze(R"(
+        error refill(&own []i32 values) {
+            values->clear();
+            return values->append(42);
+        }
+        usize capacity(&const own []i32 values) {
+            return values->capacity();
+        }
+        i32 f!() {
+            values := new<own []i32>!(1);
+            if refill(&values) != none { return 1; }
+            &const own []i32 readOnly = &values;
+            return values[0] + capacity(&values) as i32 +
+                readOnly->capacity() as i32;
+        }
+    )");
+    for (const auto& diagnostic : valid.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_FALSE(valid.diagnostics.HasErrors());
+
+    EXPECT_TRUE(Analyze(R"(
+        void mutate(&const own []i32 values) { values->clear(); }
+    )")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze(R"(
+        error append(&const own []i32 values) {
+            return values->append(1);
+        }
+    )")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze(R"(
+        void mutate(&own []i32 values) { values.clear(); }
+    )")
+                    .diagnostics.HasErrors());
+    EXPECT_TRUE(Analyze(R"(
+        void mutate(own []i32 values) { values->clear(); }
+    )")
+                    .diagnostics.HasErrors());
+}
+
+TEST(SemanticMemoryTests, BorrowedOwningSliceMutationConflictsWithLiveViews) {
+    Analysis conflict = Analyze(R"(
+        void clear(&own []i32 values) { values->clear(); }
+        void f!() {
+            values := new<own []i32>!(1);
+            view := values[:];
+            clear(&values);
+            view.len();
+        }
+    )");
+    EXPECT_NE(FindDiagnostic(conflict, DiagnosticCode::BorrowConflict),
+              nullptr);
+}
+
 TEST(SemanticMemoryTests, CrashableNewReturnsOwnerDirectly) {
     Analysis valid = Analyze(R"(
         own []string allocate!(usize count) {
@@ -7123,8 +7751,8 @@ TEST(SemanticMemoryTests, SummarizesSafeResourceHelperChainsOnce) {
                   "(choose); } return " + previous + "(choose); }";
         previous = current;
     }
-    source += "unsafe i32 use(bool choose) { return " + previous +
-              "(choose); }";
+    source +=
+        "unsafe i32 use(bool choose) { return " + previous + "(choose); }";
 
     auto analysis = Analyze(source);
     for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
@@ -7562,6 +8190,136 @@ TEST(SemanticMemoryTests, MutableOwnerCallsCannotReceiveTheirFieldAliases) {
     EXPECT_TRUE(result.diagnostics.HasErrors());
 }
 
+TEST(SemanticMemoryTests, InterfaceReturnsPreserveManagedSliceCleanup) {
+    auto analysis = Analyze(R"(
+        interface Encode {
+            (own []u8, error) encode(&const self) default;
+            own []u8 empty(&const self) default;
+            (own []u8, error) custom(&const self) virtual;
+        };
+        (own []u8, error) Encode::encode(&const self) {
+            return new<own []u8>(1);
+        }
+        own []u8 Encode::empty(&const self) { return none; }
+        structure Item << Encode {};
+        (own []u8, error) Item::custom(&const self) override {
+            return new<own []u8>(1);
+        }
+        void inspect(&const Encode value) {
+            loop usize i = 0; i < 2; i++ {
+                bytes, err := value->encode();
+                if err != none { return; }
+                view := bytes[:];
+                view.len();
+                empty := value->empty();
+                empty[:].len();
+                custom, failure := value->custom();
+                if failure != none { return; }
+                custom[:].len();
+            }
+        }
+        void use() {
+            item := Item::init();
+            bytes, err := item.encode();
+            if err != none { return; }
+            bytes[:].len();
+            inspect(&item);
+        }
+    )");
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_FALSE(analysis.diagnostics.HasErrors());
+}
+
+TEST(SemanticMemoryTests, InterfaceContractsRejectUnprovenRawEffects) {
+    for (const std::string& source : {
+             R"(
+            interface Clear { void clear(&self, &*i32 slot) virtual; };
+            unsafe void call(&Clear target) {
+                pointer, err := new<i32>(42);
+                target->clear(&pointer);
+                free(pointer);
+            }
+        )",
+             R"(
+            interface Factory { unsafe own *i32 make(&self) virtual; };
+            unsafe void call(&Factory factory) { pointer := factory->make(); free(pointer); }
+        )",
+             R"(
+            interface Sink { unsafe void consume(&self, own *i32 value) virtual; };
+            unsafe void call(&Sink sink) { pointer, err := new<i32>(42); sink->consume(pointer); }
+        )",
+             R"(
+            interface Inspect { unsafe void inspect(&self, lend *i32 value) virtual; };
+            unsafe void call(&Inspect target) {
+                pointer, err := new<i32>(42);
+                defer target->inspect(pointer);
+                free(pointer);
+            }
+        )",
+         }) {
+        SCOPED_TRACE(source);
+        const auto result = Analyze(source);
+        EXPECT_NE(
+            FindErrorDiagnostic(result, DiagnosticCode::UnverifiedOwnership),
+            nullptr);
+    }
+}
+
+TEST(SemanticMemoryTests, InterfaceProvidersStillVerifyTheirBodies) {
+    auto result = Analyze(R"(
+        interface Run { void run(&self) virtual; };
+        structure Item << Run {};
+        void Item::run(&self) override {
+            unsafe { pointer, err := new<i32>(42); }
+        }
+        void call(&Run target) { target->run(); }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(result, DiagnosticCode::MemoryLeak), nullptr);
+}
+
+TEST(SemanticMemoryTests, MutableInterfaceCallsInvalidateOwningFieldAliases) {
+    const std::string prefix = R"(
+        interface Reset { void reset(&self) virtual; };
+        interface Observe { void observe(&const self) virtual; };
+        structure Owner << Reset, Observe { own *i32 pointer; };
+        unsafe void Owner::tear(&self) override { free(self->pointer); }
+        void Owner::observe(&const self) override {}
+        void Owner::reset(&self) override {
+            unsafe { old := take(self->pointer); free(old); }
+        }
+        unsafe void inspect(lend *i32 pointer) {}
+    )";
+    for (const std::string& body : {
+             "alias := self->pointer; if alias != null { &Reset view = self; "
+             "view->reset(); *alias = 1; }",
+             "defer inspect(self->pointer); &Reset view = self; view->reset();",
+             "alias := self->pointer; &Reset view = self; defer "
+             "inspect(alias); "
+             "defer view->reset();",
+         }) {
+        SCOPED_TRACE(body);
+        const auto result =
+            Analyze(prefix + "unsafe void Owner::bad(&self) { " + body + " }");
+        EXPECT_TRUE(
+            FindErrorDiagnostic(result, DiagnosticCode::UseAfterFree) ||
+            FindErrorDiagnostic(result, DiagnosticCode::UnverifiedOwnership));
+    }
+    const auto good = Analyze(prefix + R"(
+        void Owner::good(&self) { &Reset view = self; view->reset(); }
+        unsafe void Owner::readOnly(&self) {
+            alias := self->pointer;
+            if alias != null { &const Observe view = self; view->observe(); *alias = 1; }
+        }
+        unsafe void Owner::safeCleanupOrder(&self) {
+            alias := self->pointer; &Reset view = self;
+            defer view->reset(); defer inspect(alias);
+        }
+    )");
+    for (const auto& diagnostic : good.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+}
+
 TEST(SemanticGenericTests,
      ReusesConcreteFunctionsAndAllowsRecursionAndReferences) {
     auto result = Analyze(R"(
@@ -7894,6 +8652,44 @@ TEST(SemanticGenericTests, EnforcesBuiltinTypeSetConstraints) {
             diagnostic.message.find("does not satisfy type set 'integer'") !=
             std::string::npos;
     EXPECT_TRUE(constraint);
+}
+
+TEST(SemanticGenericTests, UsesInterfaceConstraintsDuringSpecialization) {
+    Analysis analysis = Analyze(R"(
+        interface Readable { i32 read(&const self) virtual; };
+        structure Item << Readable { i32 value; };
+        i32 Item::read(&const self) override { return self->value; }
+        i32 readThrough<T: Readable>(&const T value) {
+            &const Readable view = value;
+            return view->read();
+        }
+        bool proves<T: Readable>() { return T.isof<Readable>; }
+        i32 use() {
+            item := Item::init();
+            return readThrough<Item>(&item);
+        }
+        bool proof() { return proves<Item>(); }
+    )");
+
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+}
+
+TEST(SemanticGenericTests, RejectsUnsatisfiedInterfaceConstraints) {
+    Analysis analysis = Analyze(R"(
+        interface Readable {};
+        structure Item << Readable {};
+        structure Other {};
+        bool accepts<T: Readable>() { return true; }
+        bool invalid() { return accepts<Other>(); }
+    )");
+
+    bool rejected = false;
+    for (const Diagnostic& diagnostic : analysis.diagnostics.Diagnostics())
+        rejected |=
+            diagnostic.message.find("does not satisfy type set 'Readable'") !=
+            std::string::npos;
+    EXPECT_TRUE(rejected);
 }
 
 TEST(SemanticGenericTests, SupportsNestedAndNominalCustomTypeSets) {
@@ -8244,6 +9040,66 @@ TEST(SemanticReferenceTests, AllowsDisjointStructureFieldBorrows) {
 }
 
 TEST(SemanticReferenceTests,
+     PreservesCheckedReferenceFieldProjectionsAcrossMethodCalls) {
+    auto adjacent = Analyze(R"(
+        interface Writable {
+            (usize, error) write(&self, []const u8 source) virtual;
+        };
+        structure BufferedOutput {
+            &Writable sink;
+            own []u8 buffer;
+            usize length;
+        };
+        error BufferedOutput::flush(&self) {
+            usize offset = 0;
+            count, failure :=
+                self->sink->write(self->buffer[offset:self->length]);
+            return failure;
+        }
+    )");
+    for (const auto& diagnostic : adjacent.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+
+    auto overlapping = Analyze(R"(
+        interface Peer {
+            void combine(&self, &const Peer other) virtual;
+        };
+        structure Holder {
+            &Peer peer;
+        };
+        void Holder::combinePeer(&self) {
+            self->peer->combine(self->peer);
+        }
+    )");
+    EXPECT_NE(FindDiagnostic(overlapping, DiagnosticCode::BorrowConflict),
+              nullptr);
+
+    auto externalPointee = Analyze(R"(
+        structure Pair {
+            i32 left;
+            i32 right;
+        };
+        structure View {
+            &Pair pair;
+        };
+        View View::init(&Pair pair) <- pair override {
+            return build View {
+                self.pair = pair;
+            };
+        }
+        i32 invalid() {
+            pair := Pair::init();
+            view := View::init(&pair);
+            left := &view.pair->left;
+            pair.left = 42;
+            return *left;
+        }
+    )");
+    EXPECT_NE(FindDiagnostic(externalPointee, DiagnosticCode::BorrowConflict),
+              nullptr);
+}
+
+TEST(SemanticReferenceTests,
      FieldBorrowsRejectOverlappingAndWholeStructureAccess) {
     const std::string prefix = R"(
         structure Pair { i32 x; i32 y; };
@@ -8524,4 +9380,190 @@ TEST(SemanticCastTests, StringViewsCastOnlyToConstByteSlices) {
     )");
     EXPECT_NE(FindErrorDiagnostic(invalid, DiagnosticCode::InvalidCast),
               nullptr);
+}
+
+TEST(SemanticDecorationTests, RegistersMetadataWithoutJsonDerivation) {
+    Analysis analysis = Analyze(R"(
+        decoration json {
+            application(structure) target structure;
+            application(stringv name) target structure::field;
+            application(stringv name) target enum;
+            application(stringv name) target interface;
+        };
+        @json(structure) structure Record {
+            @json("first") i32 first;
+            @json("second") i32 second;
+        };
+        @json("state") enum State { Ready }
+        @json("protocol") interface Protocol {};
+    )");
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_EQ(analysis.model.DecorationContracts().size(), 1u);
+    ASSERT_EQ(analysis.model.Decorations().size(), 5u);
+    const auto& records = analysis.model.Decorations();
+    EXPECT_NE(records[1].target, records[2].target);
+    EXPECT_EQ(records[1].owner, records[2].owner);
+    for (const auto& function : analysis.model.GeneratedFunctions()) {
+        EXPECT_NE(function->Name(), "json");
+        EXPECT_NE(function->Name(), "writeJson");
+    }
+}
+
+TEST(SemanticDecorationTests, ReportsTypedArgumentRangesAndContracts) {
+    const std::string source =
+        R"(decoration meta { application(stringv name) target structure; }; @meta(42) structure Record {};)";
+    Analysis analysis = Analyze(source);
+    const auto* diagnostic =
+        FindDiagnostic(analysis, DiagnosticCode::DecorationArgumentType);
+    ASSERT_NE(diagnostic, nullptr);
+    EXPECT_EQ(source.substr(diagnostic->range.start.offset,
+                            diagnostic->range.Length()),
+              "42");
+    ASSERT_EQ(diagnostic->related.size(), 1u);
+    EXPECT_EQ(source.substr(diagnostic->related[0].range.start.offset,
+                            diagnostic->related[0].range.Length()),
+              "stringv name");
+    EXPECT_TRUE(analysis.model.Decorations().empty());
+}
+
+TEST(SemanticDecorationTests, UsesNormalCompileTimeConstantTypes) {
+    Analysis analysis = Analyze(R"(
+        const stringv NAME = "wire";
+        decoration meta { application(stringv name, i32 version, bool enabled) target structure; };
+        @meta(NAME, 1 + 2, true) structure Record {};
+    )");
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_EQ(analysis.model.Decorations().size(), 1u);
+}
+
+TEST(SemanticDecorationTests, DoesNotPublishAmbiguousMetadata) {
+    Analysis duplicateTarget = Analyze(R"(
+        decoration meta { application() target structure; application(structure) target structure; };
+        @meta structure Record {};
+    )");
+    EXPECT_NE(FindDiagnostic(duplicateTarget,
+                             DiagnosticCode::DuplicateDecorationSignature),
+              nullptr);
+    EXPECT_TRUE(duplicateTarget.model.Decorations().empty());
+    Analysis duplicateUse = Analyze(R"(
+        decoration meta { application() target structure; };
+        @meta @meta structure Record {};
+    )");
+    EXPECT_NE(FindDiagnostic(duplicateUse,
+                             DiagnosticCode::DuplicateDecorationApplication),
+              nullptr);
+    EXPECT_TRUE(duplicateUse.model.Decorations().empty());
+}
+
+TEST(SemanticDecorationTests, RejectsOutOfRangeMetadataWithoutPublishingIt) {
+    Analysis analysis = Analyze(R"(
+        decoration meta { application(u8 value) target structure; };
+        @meta(256) structure Record {};
+    )");
+    EXPECT_NE(
+        FindDiagnostic(analysis, DiagnosticCode::IntegerLiteralOutOfRange),
+        nullptr);
+    EXPECT_TRUE(analysis.model.Decorations().empty());
+}
+
+TEST(SemanticGenericTests, OwnedSlicePatternsBindOnlyInSelectedBranches) {
+    auto analysis = Analyze(R"(
+        structure Item { i32 value; };
+        i32 depth<T>() {
+            if T.isof<own []Element> {
+                return 1 + depth<Element>();
+            } else if T.isof<i32> {
+                return 0;
+            } else if T.isof<Item> {
+                Item value = none;
+                return value.value;
+            } else {
+                return missing();
+            }
+        }
+        bool exact<T, E>() { return T.isof<own []E>; }
+        i32 main() {
+            bool yes = exact<own []i32, i32>();
+            bool no = exact<own []i32, u32>();
+            return depth<own []own []Item>() + depth<i32>();
+        }
+    )");
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        EXPECT_NE(diagnostic.severity, DiagnosticSeverity::Error) << diagnostic.message;
+}
+
+TEST(SemanticGenericTests, OwnedSlicePatternBindingsDoNotEscapeOrShadowTypes) {
+    for (const std::string& source : {
+        R"(void check<T>() { if T.isof<own []E> { E value = none; } E escaped = none; }
+            i32 main() { check<own []i32>(); return 0; })",
+        R"(void check<T>() { if T.isof<own []E> {} else { E escaped = none; } }
+            i32 main() { check<i32>(); return 0; })",
+        R"(structure E {}; void check<T>() { if T.isof<own []E> { missing(); } }
+            i32 main() { check<own []E>(); return 0; })",
+        R"(void check<T, E>() { if T.isof<own []E> { missing(); } }
+            i32 main() { check<own []i32, i32>(); return 0; })"
+    }) {
+        SCOPED_TRACE(source);
+        auto analysis = Analyze(source);
+        EXPECT_TRUE(analysis.diagnostics.HasErrors());
+    }
+}
+
+TEST(SemanticGenericTests, OwnedSlicePatternsKeepOrdinaryLoopAndBranchChecking) {
+    auto analysis = Analyze(R"(
+        void check<T>(bool flag) {
+            if flag { unknownRuntimeCall(); }
+            if T.isof<own []E> { E value = none; }
+        }
+        i32 main() { check<own []i32>(false); return 0; }
+    )");
+    EXPECT_TRUE(analysis.diagnostics.HasErrors());
+}
+
+TEST(SemanticDecorationTests, LegacyJsonHasNoCompilerCounterpart) {
+    auto analysis = Analyze(R"(
+        decoration json;
+        @json(structure) structure Record { @json("key") i32 value; };
+    )");
+    std::size_t missingContracts = 0;
+    for (const auto& diagnostic : analysis.diagnostics.Diagnostics())
+        if (diagnostic.code == DiagnosticCode::InvalidDecoration &&
+            diagnostic.message.find("requires a typed application contract") !=
+                std::string::npos)
+            ++missingContracts;
+    EXPECT_EQ(missingContracts, 2u);
+    for (const auto& function : analysis.model.GeneratedFunctions()) {
+        EXPECT_NE(function->Name(), "json");
+        EXPECT_NE(function->Name(), "writeJson");
+        EXPECT_NE(function->Name(), "readJson");
+        EXPECT_NE(function->Name(), "fromJson");
+    }
+}
+
+TEST(SemanticDecorationTests, JsonMethodNamesHaveOrdinaryContracts) {
+    auto analysis = Analyze(R"(
+        decoration json { application(structure) target structure; };
+        @json(structure) structure Record {};
+        i32 Record::json(&self) { return 1; }
+        bool Record::writeJson(&const self) { return true; }
+        void Record::readJson(&self, i32 value) {}
+        i32 Record::fromJson() { return 2; }
+    )");
+    ASSERT_FALSE(analysis.diagnostics.HasErrors());
+    auto invalid = Analyze(R"(
+        decoration json { application(structure) target structure; };
+        @json(structure) structure Record {};
+        i32 Record::json(&self) override { return 1; }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(invalid, DiagnosticCode::InvalidLifecycle),
+              nullptr);
+}
+
+TEST(SemanticDecorationTests, JsonSliceAppendIsNotAnIntrinsic) {
+    auto analysis = Analyze(R"(
+        void use() { __json_slice_append(); }
+    )");
+    EXPECT_NE(FindErrorDiagnostic(analysis, DiagnosticCode::UnknownName), nullptr);
 }

@@ -11,6 +11,8 @@ module std;
     :: root::encoding::binary
     :: root::encoding::hex
     :: root::encoding::base64
+    :: root::encoding::base64url
+    :: root::encoding::percent
     :: root::hashing::hashing
     :: root::io::stream
     :: root::io::buffered
@@ -40,6 +42,7 @@ module std;
     :: root::random::errors as random_errors
     :: root::time::duration
     :: root::time::clock
+    :: root::time::civil
     :: root::time::errors as time_errors
     :: root::text::ascii
     :: root::text::utf8

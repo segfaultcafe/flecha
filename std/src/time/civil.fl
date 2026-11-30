@@ -1,0 +1,393 @@
+module civil;
+under namespace root::time;
+
+@imports
+    :: root::text::strings
+    :: root::time::clock
+    :: root::time::duration
+    :: root::time::errors;
+
+const i64 SECONDS_PER_DAY = 86400;
+const u32 NANOSECONDS_PER_SECOND = 1000000000;
+const i32 MINIMUM_YEAR = 0;
+const i32 MAXIMUM_YEAR = 9999;
+
+// Represents a validated proleptic-Gregorian date from year 0000 through
+// 9999. Its representation is private and its operations are deterministic,
+// nonallocating, and independent of host calendar or locale facilities.
+export structure CivilDate {
+    private i32 yearValue;
+    private u8 monthValue;
+    private u8 dayValue;
+};
+
+// Constructs a validated proleptic-Gregorian date in the supported range.
+(CivilDate, error) CivilDate::fromParts(i32 year, u8 month, u8 day) {
+    if !valid_date(year, month, day) {
+        return (none, errors::TimeError.InvalidDate);
+    }
+    return (build CivilDate {
+        self.yearValue = year;
+        self.monthValue = month;
+        self.dayValue = day;
+    }, none);
+}
+
+// Returns the astronomical year, including year zero.
+i32 CivilDate::year(&const self) {
+    return self->yearValue;
+}
+
+// Returns the month from 1 through 12.
+u8 CivilDate::month(&const self) {
+    return self->monthValue;
+}
+
+// Returns the one-based day of this month.
+u8 CivilDate::day(&const self) {
+    return self->dayValue;
+}
+
+// Represents a validated UTC civil date-time from 0000-01-01T00:00:00Z
+// through 9999-12-31T23:59:59.999999999Z. Leap seconds are excluded.
+export structure UtcDateTime {
+    private CivilDate dateValue;
+    private u8 hourValue;
+    private u8 minuteValue;
+    private u8 secondValue;
+    private u32 nanosecondValue;
+};
+
+// Constructs a validated UTC civil date-time in the supported range.
+(UtcDateTime, error) UtcDateTime::fromParts(
+    i32 year,
+    u8 month,
+    u8 day,
+    u8 hour,
+    u8 minute,
+    u8 second,
+    u32 nanosecond = 0,
+) {
+    date, dateError := CivilDate::fromParts(year, month, day);
+    if dateError != none {
+        return (none, dateError);
+    }
+    if hour > 23 or minute > 59 or second > 59 {
+        return (none, errors::TimeError.InvalidTime);
+    }
+    if nanosecond >= NANOSECONDS_PER_SECOND {
+        return (none, errors::TimeError.InvalidNanoseconds);
+    }
+
+    return (build UtcDateTime {
+        self.dateValue = date;
+        self.hourValue = hour;
+        self.minuteValue = minute;
+        self.secondValue = second;
+        self.nanosecondValue = nanosecond;
+    }, none);
+}
+
+// Converts a supported normalized Unix timestamp to UTC civil fields.
+(UtcDateTime, error) UtcDateTime::fromTimestamp(clock::Timestamp value) {
+    i64 days = value.unixSeconds() / SECONDS_PER_DAY;
+    i64 withinDay = value.unixSeconds() % SECONDS_PER_DAY;
+    if withinDay < 0 {
+        days--;
+        withinDay = withinDay + SECONDS_PER_DAY;
+    }
+
+    year, month, day := civil_from_days(days);
+    if year < MINIMUM_YEAR or year > MAXIMUM_YEAR {
+        return (none, errors::TimeError.TimestampOutOfRange);
+    }
+
+    const u8 HOUR = (withinDay / 3600).cast<u8>;
+    withinDay = withinDay % 3600;
+    const u8 MINUTE = (withinDay / 60).cast<u8>;
+    const u8 SECOND = (withinDay % 60).cast<u8>;
+    return UtcDateTime::fromParts(
+        year,
+        month,
+        day,
+        HOUR,
+        MINUTE,
+        SECOND,
+        value.subsecondNanoseconds()
+    );
+}
+
+// Returns this date-time's date value without allocation.
+CivilDate UtcDateTime::date(&const self) {
+    return self->dateValue;
+}
+
+// Returns the hour from 0 through 23.
+u8 UtcDateTime::hour(&const self) {
+    return self->hourValue;
+}
+
+// Returns the minute from 0 through 59.
+u8 UtcDateTime::minute(&const self) {
+    return self->minuteValue;
+}
+
+// Returns the second from 0 through 59; leap second 60 is never represented.
+u8 UtcDateTime::second(&const self) {
+    return self->secondValue;
+}
+
+// Returns the normalized nanosecond fraction.
+u32 UtcDateTime::nanosecond(&const self) {
+    return self->nanosecondValue;
+}
+
+// Converts this UTC value to a normalized Unix timestamp.
+(clock::Timestamp, error) UtcDateTime::toTimestamp(&const self) {
+    const i64 DAYS = days_from_civil(
+        self->dateValue.year(),
+        self->dateValue.month(),
+        self->dateValue.day()
+    );
+    const i64 SECONDS =
+        DAYS * SECONDS_PER_DAY + self->hourValue.cast<i64> * 3600 +
+            self->minuteValue.cast<i64> * 60 + self->secondValue.cast<i64>;
+    return clock::Timestamp::fromUnixParts(SECONDS, self->nanosecondValue);
+}
+
+// Parses one complete strict RFC 3339 date-time. Uppercase T and Z are
+// required, numeric offsets use ±HH:MM, leap seconds are rejected, and a
+// successful result is normalized to a supported UTC Timestamp.
+export (clock::Timestamp, error) parse_rfc3339(stringv value) {
+    const usize LENGTH = value.len().cast<usize>;
+    if LENGTH < 20 or byte_at(value, 4) != 45 or byte_at(value, 7) != 45 or
+        byte_at(value, 10) != 84 or byte_at(value, 13) != 58 or
+        byte_at(value, 16) != 58 {
+        return (none, errors::TimeError.InvalidFormat);
+    }
+
+    year, yearValid := parse_digits(value, 0, 4);
+    month, monthValid := parse_digits(value, 5, 2);
+    day, dayValid := parse_digits(value, 8, 2);
+    hour, hourValid := parse_digits(value, 11, 2);
+    minute, minuteValid := parse_digits(value, 14, 2);
+    second, secondValid := parse_digits(value, 17, 2);
+    if !yearValid or !monthValid or !dayValid or !hourValid or
+        !minuteValid or !secondValid {
+        return (none, errors::TimeError.InvalidFormat);
+    }
+
+    usize index = 19;
+    u32 nanosecond = 0;
+    if index < LENGTH and byte_at(value, index) == 46 {
+        index++;
+        usize digits = 0;
+        while index < LENGTH and is_digit(byte_at(value, index)) {
+            if digits == 9 {
+                return (none, errors::TimeError.InvalidFormat);
+            }
+            nanosecond = nanosecond * 10 +
+                (byte_at(value, index) - 48).cast<u32>;
+            digits++;
+            index++;
+        }
+        if digits == 0 {
+            return (none, errors::TimeError.InvalidFormat);
+        }
+        while digits < 9 {
+            nanosecond *= 10;
+            digits++;
+        }
+    }
+
+    local, civilError := UtcDateTime::fromParts(
+        year.cast<i32>,
+        month.cast<u8>,
+        day.cast<u8>,
+        hour.cast<u8>,
+        minute.cast<u8>,
+        second.cast<u8>,
+        nanosecond
+    );
+    if civilError != none {
+        return (none, civilError);
+    }
+    timestamp, timestampError := local.toTimestamp();
+    if timestampError != none {
+        return (none, timestampError);
+    }
+
+    if index == LENGTH - 1 and byte_at(value, index) == 90 {
+        return (timestamp, none);
+    }
+    if index + 6 != LENGTH or (
+        byte_at(value, index) != 43 and byte_at(value, index) != 45
+    ) or byte_at(value, index + 3) != 58 {
+        return (none, errors::TimeError.InvalidFormat);
+    }
+
+    offsetHour, offsetHourValid := parse_digits(value, index + 1, 2);
+    offsetMinute, offsetMinuteValid := parse_digits(value, index + 4, 2);
+    if !offsetHourValid or !offsetMinuteValid or offsetHour > 23 or
+        offsetMinute > 59 {
+        return (none, errors::TimeError.InvalidOffset);
+    }
+
+    const u64 OFFSET_SECONDS =
+        (offsetHour * 3600 + offsetMinute * 60).cast<u64>;
+    offset := duration::Duration::fromSeconds(OFFSET_SECONDS);
+    normalized, normalizationError := timestamp.checkedSub(offset);
+    if byte_at(value, index) == 45 {
+        normalized, normalizationError = timestamp.checkedAdd(offset);
+    }
+    if normalizationError != none {
+        return (none, errors::TimeError.TimestampOutOfRange);
+    }
+
+    _, rangeError := UtcDateTime::fromTimestamp(normalized);
+    if rangeError != none {
+        return (none, rangeError);
+    }
+    return (normalized, none);
+}
+
+// Formats a supported timestamp as canonical UTC RFC 3339 text with Z. A
+// nonzero fraction preserves nanosecond precision while removing only trailing
+// zeroes. The owning result reports AllocationError.OutOfMemory on failure.
+export (string, error) format_rfc3339(clock::Timestamp value) {
+    dateTime, rangeError := UtcDateTime::fromTimestamp(value);
+    if rangeError != none {
+        return (none, rangeError);
+    }
+
+    [30]u8 output = none;
+    date := dateTime.date();
+    write_fixed(output[:], 0, date.year().cast<u32>, 4);
+    output[4] = 45;
+    write_fixed(output[:], 5, date.month().cast<u32>, 2);
+    output[7] = 45;
+    write_fixed(output[:], 8, date.day().cast<u32>, 2);
+    output[10] = 84;
+    write_fixed(output[:], 11, dateTime.hour().cast<u32>, 2);
+    output[13] = 58;
+    write_fixed(output[:], 14, dateTime.minute().cast<u32>, 2);
+    output[16] = 58;
+    write_fixed(output[:], 17, dateTime.second().cast<u32>, 2);
+
+    usize length = 19;
+    u32 fraction = dateTime.nanosecond();
+    if fraction != 0 {
+        usize digits = 9;
+        while fraction % 10 == 0 {
+            fraction /= 10;
+            digits--;
+        }
+        output[length] = 46;
+        length++;
+        write_fixed(output[:], length, fraction, digits);
+        length = length + digits;
+    }
+    output[length] = 90;
+    length++;
+    return strings::string_from_bytes(output[:length]);
+}
+
+bool valid_date(i32 year, u8 month, u8 day) {
+    if year < MINIMUM_YEAR or year > MAXIMUM_YEAR or month < 1 or month > 12 {
+        return false;
+    }
+    return day >= 1 and day <= days_in_month(year, month);
+}
+
+u8 days_in_month(i32 year, u8 month) {
+    if month == 2 {
+        if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0) {
+            return 29;
+        }
+        return 28;
+    }
+    if month == 4 or month == 6 or month == 9 or month == 11 {
+        return 30;
+    }
+    return 31;
+}
+
+i64 days_from_civil(i32 year, u8 month, u8 day) {
+    i64 adjustedYear = year.cast<i64>;
+    if month <= 2 {
+        adjustedYear--;
+    }
+    const i64 ERA = floor_div(adjustedYear, 400);
+    const i64 YEAR_OF_ERA = adjustedYear - ERA * 400;
+    i64 adjustedMonth = month.cast<i64>;
+    if month > 2 {
+        adjustedMonth = adjustedMonth - 3;
+    } else {
+        adjustedMonth = adjustedMonth + 9;
+    }
+    const i64 DAY_OF_YEAR =
+        (153 * adjustedMonth + 2) / 5 + day.cast<i64> - 1;
+    const i64 DAY_OF_ERA = YEAR_OF_ERA * 365 + YEAR_OF_ERA / 4 -
+        YEAR_OF_ERA / 100 + DAY_OF_YEAR;
+    return ERA * 146097 + DAY_OF_ERA - 719468;
+}
+
+(i32, u8, u8) civil_from_days(i64 days) {
+    const i64 COORDINATE = days + 719468;
+    const i64 ERA = floor_div(COORDINATE, 146097);
+    const i64 DAY_OF_ERA = COORDINATE - ERA * 146097;
+    const i64 YEAR_OF_ERA = (
+        DAY_OF_ERA - DAY_OF_ERA / 1460 + DAY_OF_ERA / 36524 -
+            DAY_OF_ERA / 146096
+    ) / 365;
+    i64 year = YEAR_OF_ERA + ERA * 400;
+    const i64 DAY_OF_YEAR = DAY_OF_ERA - (
+        365 * YEAR_OF_ERA + YEAR_OF_ERA / 4 - YEAR_OF_ERA / 100
+    );
+    const i64 MONTH_PRIME = (5 * DAY_OF_YEAR + 2) / 153;
+    const i64 DAY = DAY_OF_YEAR - (153 * MONTH_PRIME + 2) / 5 + 1;
+    i64 month = MONTH_PRIME + 3;
+    if MONTH_PRIME >= 10 {
+        month = MONTH_PRIME - 9;
+        year++;
+    }
+    return (year.cast<i32>, month.cast<u8>, DAY.cast<u8>);
+}
+
+i64 floor_div(i64 value, i64 divisor) {
+    i64 quotient = value / divisor;
+    if value % divisor < 0 {
+        quotient--;
+    }
+    return quotient;
+}
+
+u8 byte_at(stringv value, usize index) {
+    return value[index.cast<u32>].cast<u8>;
+}
+
+bool is_digit(u8 value) {
+    return value >= 48 and value <= 57;
+}
+
+(u32, bool) parse_digits(stringv value, usize start, usize count) {
+    u32 result = 0;
+    loop usize offset = 0; offset < count; offset++ {
+        const u8 BYTE = byte_at(value, start + offset);
+        if !is_digit(BYTE) {
+            return (none, false);
+        }
+        result = result * 10 + (BYTE - 48).cast<u32>;
+    }
+    return (result, true);
+}
+
+void write_fixed([]u8 output, usize start, u32 value, usize digits) {
+    usize remaining = digits;
+    u32 rest = value;
+    while remaining > 0 {
+        remaining--;
+        output[start + remaining] = (rest % 10).cast<u8> + 48;
+        rest /= 10;
+    }
+}

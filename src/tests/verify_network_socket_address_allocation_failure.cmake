@@ -16,11 +16,16 @@ if(FLECHA_SANITIZERS)
     list(APPEND sanitizerFlags -fsanitize=address,undefined)
 endif()
 
+if(NOT DEFINED FLECHA_ALLOCATION_SYMBOL OR
+   "${FLECHA_ALLOCATION_SYMBOL}" STREQUAL "")
+    set(FLECHA_ALLOCATION_SYMBOL realloc)
+endif()
+
 execute_process(
     COMMAND "${FLECHA_LINKER}" "${FLECHA_HARNESS}" "${FLECHA_OUTPUT}.o"
         "-DFLECHA_STRING_FAIL_CALL=${FLECHA_STRING_FAIL_CALL}"
         "${FLECHA_RUNTIME}" ${sanitizerFlags}
-        -Wl,--wrap=realloc
+        "-Wl,--wrap=${FLECHA_ALLOCATION_SYMBOL}"
         -o "${FLECHA_OUTPUT}"
     RESULT_VARIABLE linkResult
     ERROR_VARIABLE linkError

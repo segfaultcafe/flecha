@@ -1,0 +1,198 @@
+module civil_test;
+under namespace root::time;
+
+@imports
+    :: root::time::civil
+    :: root::time::clock
+    :: root::time::errors
+    :: lib::std::tests::testing
+    :: lib::std::tests::asserts;
+
+test civil_dates_validate_gregorian_months_and_leap_years(
+    &testing::UnitTest t
+) {
+    leap400, leap400Error := civil::CivilDate::fromParts(2000, 2, 29);
+    _, centuryError := civil::CivilDate::fromParts(1900, 2, 29);
+    leap4, leap4Error := civil::CivilDate::fromParts(2004, 2, 29);
+    _, commonError := civil::CivilDate::fromParts(2001, 2, 29);
+    _, monthError := civil::CivilDate::fromParts(2024, 13, 1);
+    _, dayError := civil::CivilDate::fromParts(2024, 4, 31);
+
+    asserts::is_true(
+        t,
+        leap400Error == none and leap400.year() == 2000 and
+            leap400.month() == 2 and leap400.day() == 29,
+        "years divisible by 400 are leap years"
+    );
+    asserts::is_true(
+        t,
+        leap4Error == none and leap4.day() == 29,
+        "ordinary years divisible by four are leap years"
+    );
+    asserts::is_true(
+        t,
+        centuryError == errors::TimeError.InvalidDate and
+            commonError == errors::TimeError.InvalidDate and
+            monthError == errors::TimeError.InvalidDate and
+            dayError == errors::TimeError.InvalidDate,
+        "invalid month lengths and Gregorian exceptions are rejected"
+    );
+}
+
+test utc_civil_timestamp_conversion_round_trips_boundaries(
+    &testing::UnitTest t
+) {
+    epoch, epochError :=
+        civil::UtcDateTime::fromParts(1970, 1, 1, 0, 0, 0);
+    epochTimestamp, epochTimestampError := epoch.toTimestamp();
+    before, beforeError :=
+        civil::UtcDateTime::fromParts(1969, 12, 31, 23, 59, 59, 500000000);
+    beforeTimestamp, beforeTimestampError := before.toTimestamp();
+    restored, restoredError :=
+        civil::UtcDateTime::fromTimestamp(beforeTimestamp);
+
+    asserts::is_true(
+        t,
+        epochError == none and epochTimestampError == none and
+            epochTimestamp.unixSeconds() == 0,
+        "the Unix epoch maps to zero"
+    );
+    asserts::is_true(
+        t,
+        beforeError == none and beforeTimestampError == none and
+            beforeTimestamp.unixSeconds() == -1 and
+            beforeTimestamp.subsecondNanoseconds() == 500000000,
+        "pre-epoch conversion uses normalized floor-style parts"
+    );
+    date := restored.date();
+    asserts::is_true(
+        t,
+        restoredError == none and date.year() == 1969 and
+            date.month() == 12 and date.day() == 31 and
+            restored.hour() == 23 and restored.minute() == 59 and
+            restored.second() == 59 and restored.nanosecond() == 500000000,
+        "timestamp conversion restores every civil field"
+    );
+
+    minimum, minimumError :=
+        civil::UtcDateTime::fromParts(0, 1, 1, 0, 0, 0);
+    maximum, maximumError := civil::UtcDateTime::fromParts(
+        9999, 12, 31, 23, 59, 59, 999999999
+    );
+    minimumTimestamp, minimumTimestampError := minimum.toTimestamp();
+    maximumTimestamp, maximumTimestampError := maximum.toTimestamp();
+    minimumRestored, minimumRestoredError :=
+        civil::UtcDateTime::fromTimestamp(minimumTimestamp);
+    maximumRestored, maximumRestoredError :=
+        civil::UtcDateTime::fromTimestamp(maximumTimestamp);
+    minimumDate := minimumRestored.date();
+    maximumDate := maximumRestored.date();
+    asserts::is_true(
+        t,
+        minimumError == none and maximumError == none and
+            minimumTimestampError == none and maximumTimestampError == none and
+            minimumRestoredError == none and maximumRestoredError == none and
+            minimumDate.year() == 0 and maximumDate.year() == 9999 and
+            maximumRestored.nanosecond() == 999999999,
+        "the documented supported endpoints round trip"
+    );
+}
+
+test rfc3339_parsing_normalizes_z_and_numeric_offsets(
+    &testing::UnitTest t
+) {
+    epoch, epochError := civil::parse_rfc3339("1970-01-01T00:00:00Z");
+    east, eastError := civil::parse_rfc3339("1970-01-01T01:30:00+01:30");
+    west, westError := civil::parse_rfc3339("1969-12-31T22:00:00-02:00");
+    fraction, fractionError :=
+        civil::parse_rfc3339("2000-02-29T23:59:59.000000001Z");
+    rollover, rolloverError :=
+        civil::parse_rfc3339("2000-01-01T00:30:00+01:00");
+    rolloverCivil, rolloverCivilError :=
+        civil::UtcDateTime::fromTimestamp(rollover);
+
+    asserts::is_true(
+        t,
+        epochError == none and eastError == none and westError == none and
+            epoch.unixSeconds() == 0 and east.unixSeconds() == 0 and
+            west.unixSeconds() == 0,
+        "numeric offsets normalize to the same instant as Z"
+    );
+    asserts::is_true(
+        t,
+        fractionError == none and fraction.subsecondNanoseconds() == 1,
+        "fractional seconds preserve nanosecond precision"
+    );
+    rolloverDate := rolloverCivil.date();
+    asserts::is_true(
+        t,
+        rolloverError == none and rolloverCivilError == none and
+            rolloverDate.year() == 1999 and rolloverDate.month() == 12 and
+            rolloverDate.day() == 31 and rolloverCivil.hour() == 23 and
+            rolloverCivil.minute() == 30,
+        "offset normalization can roll into the previous date"
+    );
+}
+
+test rfc3339_formatting_is_canonical_utc_text(&testing::UnitTest t) {
+    value, valueError :=
+        civil::parse_rfc3339("2024-02-29T03:04:05.120000000Z");
+    formatted, formatError := civil::format_rfc3339(value);
+    preEpoch, preEpochError :=
+        clock::Timestamp::fromUnixParts(-1, 500000000);
+    preEpochText, preEpochFormatError := civil::format_rfc3339(preEpoch);
+    whole, wholeError := civil::parse_rfc3339("2001-01-01T00:00:00Z");
+    wholeText, wholeFormatError := civil::format_rfc3339(whole);
+
+    asserts::is_true(
+        t,
+        valueError == none and formatError == none and
+            formatted == "2024-02-29T03:04:05.12Z",
+        "formatting removes only unnecessary fractional trailing zeroes"
+    );
+    asserts::is_true(
+        t,
+        preEpochError == none and preEpochFormatError == none and
+            preEpochText == "1969-12-31T23:59:59.5Z",
+        "pre-epoch timestamps format canonically"
+    );
+    asserts::is_true(
+        t,
+        wholeError == none and wholeFormatError == none and
+            wholeText == "2001-01-01T00:00:00Z",
+        "whole seconds omit the fractional component"
+    );
+}
+
+test rfc3339_rejects_invalid_syntax_fields_offsets_and_range(
+    &testing::UnitTest t
+) {
+    _, lowercaseError := civil::parse_rfc3339("1970-01-01t00:00:00z");
+    _, leapSecondError := civil::parse_rfc3339("2016-12-31T23:59:60Z");
+    _, dateError := civil::parse_rfc3339("1900-02-29T00:00:00Z");
+    _, offsetError := civil::parse_rfc3339("1970-01-01T00:00:00+24:00");
+    _, fractionError := civil::parse_rfc3339("1970-01-01T00:00:00.Z");
+    _, precisionError :=
+        civil::parse_rfc3339("1970-01-01T00:00:00.1234567890Z");
+    _, belowRangeError :=
+        civil::parse_rfc3339("0000-01-01T00:00:00+00:01");
+    _, aboveRangeError :=
+        civil::parse_rfc3339("9999-12-31T23:59:59-00:01");
+
+    asserts::is_true(
+        t,
+        lowercaseError == errors::TimeError.InvalidFormat and
+            leapSecondError == errors::TimeError.InvalidTime and
+            dateError == errors::TimeError.InvalidDate and
+            offsetError == errors::TimeError.InvalidOffset and
+            fractionError == errors::TimeError.InvalidFormat and
+            precisionError == errors::TimeError.InvalidFormat,
+        "strict syntax and civil field validation reject malformed input"
+    );
+    asserts::is_true(
+        t,
+        belowRangeError == errors::TimeError.TimestampOutOfRange and
+            aboveRangeError == errors::TimeError.TimestampOutOfRange,
+        "offset normalization cannot leave the supported civil range"
+    );
+}

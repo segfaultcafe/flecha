@@ -12,13 +12,17 @@
 #include <utility>
 #include <vector>
 
+#include "core/ast_walk.hpp"
 #include "core/integer_literal.hpp"
 #include "core/output_format.hpp"
 #include "core/token_type.hpp"
 #include "semantic/allocation_checker.hpp"
+#include "semantic/async_plan.hpp"
 #include "semantic/borrow_checker.hpp"
+#include "semantic/compile_time_value.hpp"
 #include "semantic/definite_assignment.hpp"
 #include "semantic/generic_expander.hpp"
+#include "semantic/method_contract.hpp"
 
 namespace flecha::semantic {
 namespace {
@@ -32,42 +36,37 @@ std::string TypeMismatch(SemanticType expected, SemanticType actual) {
            std::string(actual.Name()) + "'";
 }
 
-std::string MangleType(SemanticType type) {
-    std::string result = type.IsConst() ? "K" : "N";
-    result += std::to_string(static_cast<int>(type.Kind()));
-    if (type.Kind() == SemanticTypeKind::Structure ||
-        type.Kind() == SemanticTypeKind::Enum ||
-        type.Kind() == SemanticTypeKind::NamedError) {
-        const std::string name(type.Name());
-        result += "_" + std::to_string(name.size()) + name;
-    }
-    if (type.Target()) result += "T" + MangleType(*type.Target());
-    if (type.Kind() == SemanticTypeKind::Array)
-        result += "L" + std::to_string(type.Length());
-    if (type.Kind() == SemanticTypeKind::Tuple) {
-        result += "E" + std::to_string(type.Elements().size());
-        for (const SemanticType element : type.Elements())
-            result += MangleType(element);
-    }
-    if (type.Kind() == SemanticTypeKind::Function) {
-        result += "R" + MangleType(type.Signature().result);
-        result += "P" + std::to_string(type.Signature().parameters.size());
-        for (const SemanticType parameter : type.Signature().parameters)
-            result += MangleType(parameter);
-    }
-    return result;
-}
-
 std::string OverloadLinkName(const FunctionSymbol& function) {
     std::string result = function.Name() + "$overload$";
     for (const SemanticType parameter : function.ParameterTypes())
-        result += MangleType(parameter);
+        result += CanonicalTypeIdentity(parameter);
     return result;
 }
 
 bool SameParameterTypes(const FunctionSymbol& left,
                         const FunctionSymbol& right) {
     return left.ParameterTypes() == right.ParameterTypes();
+}
+
+bool CanReachTryPropagation(const ControlFlowGraph& graph,
+                            const core::TryExpression& expression) {
+    std::vector<NodeId> pending;
+    for (const FlowNode& node : graph.nodes)
+        if (node.propagationDispatch == &expression &&
+            node.successors.size() >= 2)
+            pending.push_back(node.successors[1]);
+
+    std::unordered_set<NodeId> visited;
+    while (!pending.empty()) {
+        const NodeId id = pending.back();
+        pending.pop_back();
+        if (!visited.insert(id).second) continue;
+        const FlowNode& node = graph.nodes[id];
+        if (node.propagationReturn == &expression) return true;
+        pending.insert(pending.end(), node.successors.begin(),
+                       node.successors.end());
+    }
+    return false;
 }
 
 std::optional<SemanticType> PrimitiveNumericType(const std::string& name) {
@@ -191,31 +190,6 @@ bool RequiresBorrowSource(SemanticType type) {
         return false;
     };
     return contains(contains, type);
-}
-
-bool CanCarryBorrow(SemanticType type) {
-    std::unordered_set<const StructureType*> structures;
-    const auto carries = [&](const auto& self, SemanticType candidate) -> bool {
-        if (candidate.HasBorrowedLifetime() ||
-            candidate.Kind() == SemanticTypeKind::Function)
-            return true;
-        if (candidate.Kind() == SemanticTypeKind::Tuple)
-            return std::any_of(
-                candidate.Elements().begin(), candidate.Elements().end(),
-                [&](SemanticType element) { return self(self, element); });
-        if (candidate.Kind() == SemanticTypeKind::Array ||
-            candidate.Kind() == SemanticTypeKind::OwnedBuffer ||
-            candidate.Kind() == SemanticTypeKind::OwnedSlice)
-            return self(self, *candidate.Target());
-        if (candidate.Kind() == SemanticTypeKind::Structure) {
-            if (!candidate.Structure()->validLayout) return false;
-            if (!structures.insert(candidate.Structure()).second) return false;
-            for (const StructureField& field : candidate.Structure()->fields)
-                if (self(self, field.type)) return true;
-        }
-        return false;
-    };
-    return carries(carries, type);
 }
 
 bool ContainsRawPointer(SemanticType type) {
@@ -365,8 +339,9 @@ std::optional<std::uint64_t> StorageSize(SemanticType type,
         case SemanticTypeKind::Pointer:
             return sizeof(void*);
         case SemanticTypeKind::OwnedBuffer:
-        case SemanticTypeKind::OwnedSlice:
             return 2 * sizeof(void*);
+        case SemanticTypeKind::OwnedSlice:
+            return 3 * sizeof(void*);
         case SemanticTypeKind::Function:
             return 3 * sizeof(void*);
         case SemanticTypeKind::Slice:
@@ -602,6 +577,11 @@ void SemanticAnalyzer::BindImports(const core::CompilationUnit& unit) {
                                *declaration)
                                .Name();
                 else if (declaration->Kind() ==
+                         core::AstNodeKind::InterfaceDeclaration)
+                    name = static_cast<const core::InterfaceDeclaration&>(
+                               *declaration)
+                               .Name();
+                else if (declaration->Kind() ==
                          core::AstNodeKind::EnumDeclaration)
                     name =
                         static_cast<const core::EnumDeclaration&>(*declaration)
@@ -688,10 +668,88 @@ void SemanticAnalyzer::ValidateDecorations(const core::CompilationUnit& unit) {
         const auto [previous, inserted] =
             names.emplace(decoration.Name(), &decoration);
         if (!inserted)
-            Report(
+            _diagnostics.Report(
                 diagnostics::DiagnosticCode::DuplicateDeclaration,
                 decoration.NameRange(),
-                "duplicate decoration declaration '" + decoration.Name() + "'");
+                "duplicate decoration declaration '" + decoration.Name() + "'",
+                diagnostics::DiagnosticSeverity::Error,
+                {{previous->second->NameRange(), "previous declaration"}});
+    }
+
+    for (const auto& declaration : unit.Declarations()) {
+        if (declaration->Kind() != AstNodeKind::DecorationDeclaration) continue;
+        const auto& decoration =
+            static_cast<const DecorationDeclaration&>(*declaration);
+        SetSource(decoration.sourceId);
+        DecorationContract contract{&decoration, {}};
+        std::map<core::DecorationTarget, source::SourceRange> targets;
+        for (const auto& signature : decoration.Signatures()) {
+            DecorationApplicationContract application{&signature, {}};
+            const auto [previous, inserted] =
+                targets.emplace(signature.target, signature.targetRange);
+            if (!inserted) {
+                _diagnostics.Report(
+                    diagnostics::DiagnosticCode::DuplicateDecorationSignature,
+                    signature.targetRange,
+                    "duplicate application signature for decoration target",
+                    diagnostics::DiagnosticSeverity::Error,
+                    {{previous->second, "previous target signature"}});
+                application.valid = false;
+                for (auto& prior : contract.applications)
+                    if (prior.syntax->target == signature.target)
+                        prior.valid = false;
+            }
+            if (signature.target == core::DecorationTarget::Invalid)
+                application.valid = false;
+            std::map<std::string, source::SourceRange> names;
+            for (const auto& parameter : signature.parameters) {
+                SemanticType type = SemanticType::Error();
+                if (!parameter.type) {
+                    if (parameter.marker != "structure") {
+                        Report(diagnostics::DiagnosticCode::
+                                   InvalidDecorationMarker,
+                               parameter.range,
+                               "unsupported literal decoration marker '" +
+                                   parameter.marker + "'");
+                        application.valid = false;
+                    }
+                } else {
+                    type = ResolveType(*parameter.type);
+                    const bool valid =
+                        type.IsNumeric() ||
+                        type.Kind() == SemanticTypeKind::Bool ||
+                        type.Kind() == SemanticTypeKind::Char ||
+                        type.Kind() == SemanticTypeKind::StringView ||
+                        type.Kind() == SemanticTypeKind::Enum ||
+                        type.IsErrorValue();
+                    if (!valid) {
+                        Report(diagnostics::DiagnosticCode::
+                                   InvalidDecorationParameter,
+                               parameter.type->Range(),
+                               "decoration parameters require a compile-time "
+                               "numeric, bool, char, stringv, enum, or "
+                               "error-value type");
+                        application.valid = false;
+                    }
+                    const auto [prior, unique] =
+                        names.emplace(parameter.name, parameter.nameRange);
+                    if (!unique) {
+                        _diagnostics.Report(
+                            diagnostics::DiagnosticCode::
+                                InvalidDecorationParameter,
+                            parameter.nameRange,
+                            "duplicate decoration parameter '" +
+                                parameter.name + "'",
+                            diagnostics::DiagnosticSeverity::Error,
+                            {{prior->second, "previous parameter"}});
+                        application.valid = false;
+                    }
+                }
+                application.parameters.push_back({&parameter, type});
+            }
+            contract.applications.push_back(std::move(application));
+        }
+        _model._decorationContracts.emplace(&decoration, std::move(contract));
     }
 
     const auto sourceModule =
@@ -727,7 +785,14 @@ void SemanticAnalyzer::ValidateDecorations(const core::CompilationUnit& unit) {
         for (const auto& import : module->imports) {
             if (import.alias != alias) continue;
             const auto* candidate = inModule(import.resolvedModule, name);
-            if (!candidate || !candidate->exported) continue;
+            if (!candidate) continue;
+            const bool privileged =
+                module->test && module->testPair == import.resolvedModule;
+            if (!(candidate->exported ||
+                  (candidate->quiverVisible &&
+                   candidate->quiverId == module->quiverId) ||
+                  privileged))
+                continue;
             if (result && result != candidate) return nullptr;
             result = candidate;
         }
@@ -737,168 +802,196 @@ void SemanticAnalyzer::ValidateDecorations(const core::CompilationUnit& unit) {
         [&](const DecorationApplication& application,
             const Declaration& context) -> const DecorationDeclaration* {
         const auto* result = resolve(application, context);
-        if (!result)
-            Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                   application.range,
-                   "unknown or inaccessible decoration '@" +
-                       application.Name() + "'");
+        if (!result) {
+            std::vector<diagnostics::RelatedLocation> related;
+            bool typed = false;
+            if (const core::Module* module = sourceModule(context.sourceId))
+                for (const auto& import : module->imports) {
+                    if (application.path.empty() ||
+                        import.alias != application.path.front())
+                        continue;
+                    if (const auto* candidate = inModule(import.resolvedModule,
+                                                         application.Name())) {
+                        typed = typed || candidate->HasBody();
+                        related.push_back({candidate->NameRange(),
+                                           "decoration declared here"});
+                    }
+                }
+            _diagnostics.Report(
+                typed ? diagnostics::DiagnosticCode::InaccessibleDecoration
+                      : diagnostics::DiagnosticCode::InvalidDecoration,
+                application.pathRanges.back(),
+                "unknown or inaccessible decoration '@" + application.Name() +
+                    "'",
+                diagnostics::DiagnosticSeverity::Error, std::move(related));
+        }
+        if (result) _model._decorationBindings.emplace(&application, result);
         return result;
     };
-    const auto requireCompilerCounterpart =
+    const auto requireApplicationContract =
         [&](const DecorationApplication& application,
             const DecorationDeclaration* decoration) {
-            if (!decoration || decoration->Name() == "json") return;
+            if (!decoration || decoration->HasBody()) return;
             Report(diagnostics::DiagnosticCode::InvalidDecoration,
                    application.range,
                    "decoration '@" + decoration->Name() +
-                       "' has no compiler implementation in Flecha 0.3");
+                       "' requires a typed application contract");
         };
+
+    const auto validateTyped = [&](const DecorationApplication& application,
+                                   const DecorationDeclaration* decoration,
+                                   const Declaration& owner,
+                                   const core::AstNode& target,
+                                   core::DecorationTarget category) {
+        if (!decoration || !decoration->HasBody()) return;
+        const DecorationContract& contract = *_model.ContractFor(*decoration);
+        const auto report = [&](diagnostics::DiagnosticCode code,
+                                source::SourceRange range, std::string message,
+                                source::SourceRange related) {
+            _diagnostics.Report(
+                code, range, std::move(message),
+                diagnostics::DiagnosticSeverity::Error,
+                {{related, "decoration contract declared here"}});
+        };
+        const auto signature = std::find_if(
+            contract.applications.begin(), contract.applications.end(),
+            [&](const auto& candidate) {
+                return candidate.syntax->target == category;
+            });
+        if (category == core::DecorationTarget::Invalid ||
+            signature == contract.applications.end()) {
+            report(diagnostics::DiagnosticCode::DecorationTargetMismatch,
+                   application.range,
+                   "decoration '@" + decoration->Name() +
+                       "' does not declare this target category",
+                   decoration->Range());
+            return;
+        }
+        if (!signature->valid) return;
+        if (application.arguments.size() != signature->parameters.size()) {
+            report(diagnostics::DiagnosticCode::DecorationArgumentCount,
+                   application.range,
+                   "decoration expects " +
+                       std::to_string(signature->parameters.size()) +
+                       " argument(s)",
+                   signature->syntax->range);
+            return;
+        }
+        SetSource(owner.sourceId);
+        bool valid = true;
+        for (std::size_t i = 0; i < application.arguments.size(); ++i) {
+            const auto& argument = application.arguments[i];
+            const auto& parameter = signature->parameters[i];
+            if (!parameter.syntax->type) {
+                if (argument.kind != DecorationArgumentKind::Identifier ||
+                    argument.value != parameter.syntax->marker ||
+                    argument.expression) {
+                    report(diagnostics::DiagnosticCode::InvalidDecorationMarker,
+                           argument.range,
+                           "expected literal marker '" +
+                               parameter.syntax->marker + "'",
+                           parameter.syntax->range);
+                    valid = false;
+                }
+                continue;
+            }
+            if (!argument.expression) {
+                report(diagnostics::DiagnosticCode::DecorationArgumentType,
+                       argument.range,
+                       "expected compile-time " + parameter.type.Name() +
+                           " argument",
+                       parameter.syntax->range);
+                valid = false;
+                continue;
+            }
+            const std::size_t diagnosticsBefore =
+                _diagnostics.Diagnostics().size();
+            const SemanticType actual =
+                AnalyzeExpression(*argument.expression, parameter.type);
+            // Expression diagnostics (for example a literal outside the
+            // declared integer range) must not leave consumable metadata
+            // behind.
+            for (std::size_t diagnostic = diagnosticsBefore;
+                 diagnostic < _diagnostics.Diagnostics().size(); ++diagnostic)
+                if (_diagnostics.Diagnostics()[diagnostic].severity ==
+                    diagnostics::DiagnosticSeverity::Error)
+                    valid = false;
+            std::vector<const Symbol*> dependencies;
+            if (actual.IsError() || !IsAssignable(parameter.type, actual) ||
+                !ValidateModuleConstantExpression(*argument.expression,
+                                                  dependencies)) {
+                report(diagnostics::DiagnosticCode::DecorationArgumentType,
+                       argument.range,
+                       "expected compile-time " + parameter.type.Name() +
+                           " argument",
+                       parameter.syntax->range);
+                valid = false;
+            }
+        }
+        if (valid)
+            _model._decorations.push_back(
+                {decoration, signature->syntax, &application, &target, &owner});
+    };
+
+    const auto duplicate = [&](const DecorationApplication& application,
+                               const DecorationDeclaration* decoration,
+                               std::unordered_map<const DecorationDeclaration*,
+                                                  const DecorationApplication*>&
+                                   seen) {
+        if (!decoration) return false;
+        const auto [previous, inserted] =
+            seen.emplace(decoration, &application);
+        if (inserted) return false;
+        _diagnostics.Report(
+            decoration->HasBody()
+                ? diagnostics::DiagnosticCode::DuplicateDecorationApplication
+                : diagnostics::DiagnosticCode::InvalidDecoration,
+            application.range,
+            "duplicate decoration '@" + decoration->Name() +
+                "' on the same declaration",
+            diagnostics::DiagnosticSeverity::Error,
+            {{previous->second->range, "previous application"},
+             {decoration->NameRange(), "decoration declared here"}});
+        std::erase_if(_model._decorations, [&](const auto& metadata) {
+            return metadata.application == previous->second;
+        });
+        return true;
+    };
 
     for (const auto& declaration : unit.Declarations()) {
-        std::unordered_set<const DecorationDeclaration*> seen;
+        std::unordered_map<const DecorationDeclaration*,
+                           const DecorationApplication*>
+            seen;
         for (const auto& application : declaration->decorations) {
             const auto* decoration = resolveOrReport(application, *declaration);
-            requireCompilerCounterpart(application, decoration);
-            if (decoration && !seen.insert(decoration).second)
-                Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                       application.range,
-                       "duplicate decoration '@" + decoration->Name() +
-                           "' on the same declaration");
-            if (decoration && decoration->Name() == "json" &&
-                declaration->Kind() != AstNodeKind::StructureDeclaration)
-                Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                       application.range,
-                       "@json can target only structures and their fields");
+            requireApplicationContract(application, decoration);
+            core::DecorationTarget category = core::DecorationTarget::Invalid;
+            if (declaration->Kind() == AstNodeKind::StructureDeclaration)
+                category = core::DecorationTarget::Structure;
+            else if (declaration->Kind() == AstNodeKind::EnumDeclaration)
+                category = core::DecorationTarget::Enum;
+            else if (declaration->Kind() == AstNodeKind::InterfaceDeclaration)
+                category = core::DecorationTarget::Interface;
+            if (!duplicate(application, decoration, seen))
+                validateTyped(application, decoration, *declaration,
+                              *declaration, category);
         }
         if (declaration->Kind() != AstNodeKind::StructureDeclaration) continue;
-
         const auto& structure =
             static_cast<const StructureDeclaration&>(*declaration);
-        const DecorationApplication* structureJson = nullptr;
-        const DecorationDeclaration* jsonDecoration = nullptr;
-        const DecorationApplication* jsonApplication = nullptr;
-        for (const auto& application : declaration->decorations) {
-            const auto* decoration = resolve(application, *declaration);
-            if (decoration && decoration->Name() == "json") {
-                structureJson = &application;
-                jsonDecoration = decoration;
-                jsonApplication = &application;
-            }
-        }
-
-        JsonDecorationMode mode = JsonDecorationMode::Explicit;
-        bool hasJson = structureJson != nullptr;
-        if (structureJson) {
-            if (structureJson->arguments.size() == 1 &&
-                structureJson->arguments.front().kind ==
-                    DecorationArgumentKind::Identifier &&
-                structureJson->arguments.front().value == "structure") {
-                mode = JsonDecorationMode::Default;
-            } else {
-                Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                       structureJson->range,
-                       "structure @json expects the 'structure' target");
-            }
-        }
-
-        struct Candidate final {
-            const core::StructureField* field;
-            const DecorationApplication* application;
-            std::string name;
-        };
-        std::vector<Candidate> candidates;
         for (const auto& field : structure.Fields()) {
-            const DecorationApplication* fieldJson = nullptr;
-            std::unordered_set<const DecorationDeclaration*> seen;
+            std::unordered_map<const DecorationDeclaration*,
+                               const DecorationApplication*>
+                fieldSeen;
             for (const auto& application : field->Decorations()) {
                 const auto* decoration =
                     resolveOrReport(application, *declaration);
-                requireCompilerCounterpart(application, decoration);
-                if (decoration && !seen.insert(decoration).second)
-                    Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                           application.range,
-                           "duplicate decoration '@" + decoration->Name() +
-                               "' on field '" + field->Name() + "'");
-                if (decoration && decoration->Name() == "json")
-                    fieldJson = &application;
-            }
-            if (fieldJson) {
-                hasJson = true;
-                if (!jsonApplication) {
-                    jsonApplication = fieldJson;
-                    jsonDecoration = resolve(*fieldJson, *declaration);
-                }
-                if (field->IsPrivate())
-                    Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                           fieldJson->range,
-                           "private field '" + field->Name() +
-                               "' cannot be serialized");
-                if (fieldJson->arguments.size() != 1 ||
-                    fieldJson->arguments.front().kind !=
-                        DecorationArgumentKind::String)
-                    Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                           fieldJson->range,
-                           "field @json expects one string key");
-            }
-            const bool selected =
-                !field->IsPrivate() &&
-                (mode == JsonDecorationMode::Default || fieldJson != nullptr);
-            if (!selected) continue;
-            std::string name = field->Name();
-            if (fieldJson && fieldJson->arguments.size() == 1 &&
-                fieldJson->arguments.front().kind ==
-                    DecorationArgumentKind::String)
-                name = fieldJson->arguments.front().value;
-            candidates.push_back({field.get(), fieldJson, std::move(name)});
-        }
-        if (!hasJson) continue;
-
-        JsonStructureMetadata metadata{mode, {}};
-        std::unordered_map<std::string, const Candidate*> names;
-        for (const auto& candidate : candidates) {
-            const auto [previous, inserted] =
-                names.emplace(candidate.name, &candidate);
-            if (!inserted) {
-                const source::SourceRange range =
-                    candidate.application ? candidate.application->range
-                                          : candidate.field->NameRange();
-                Report(diagnostics::DiagnosticCode::InvalidDecoration, range,
-                       "duplicate JSON key '" + candidate.name + "'");
-                continue;
-            }
-            metadata.fields.push_back({candidate.field, candidate.name});
-        }
-        if (jsonDecoration && jsonApplication) {
-            metadata.writerTypeName =
-                jsonDecoration->moduleId == structure.moduleId
-                    ? "Writer"
-                    : jsonApplication->path.front() + "::Writer";
-            metadata.readerTypeName =
-                jsonDecoration->moduleId == structure.moduleId
-                    ? "Reader"
-                    : jsonApplication->path.front() + "::Reader";
-            SetSource(structure.sourceId);
-            const Symbol* writer =
-                _currentScope->Lookup(metadata.writerTypeName);
-            if (!writer || writer->Kind() != SymbolKind::StructureType) {
-                Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                       jsonApplication->range,
-                       "@json requires its decoration module to export "
-                       "structure Writer");
-            } else {
-                metadata.writer = writer->Type().Structure();
-            }
-            const Symbol* reader =
-                _currentScope->Lookup(metadata.readerTypeName);
-            if (reader && reader->Kind() != SymbolKind::StructureType) {
-                Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                       jsonApplication->range,
-                       "@json decoration module Reader must be a structure");
-            } else if (reader) {
-                metadata.reader = reader->Type().Structure();
+                requireApplicationContract(application, decoration);
+                if (!duplicate(application, decoration, fieldSeen))
+                    validateTyped(application, decoration, *declaration, *field,
+                                  core::DecorationTarget::StructureField);
             }
         }
-        _model._jsonMetadata.emplace(&structure, std::move(metadata));
     }
 }
 
@@ -941,6 +1034,8 @@ void SemanticAnalyzer::ValidateExports(const core::CompilationUnit& unit) {
         [&](SemanticType type, const core::Declaration& api) {
             if (type.Kind() == SemanticTypeKind::Structure)
                 return declarationVisible(api, *type.Structure()->syntax);
+            if (type.Kind() == SemanticTypeKind::Interface)
+                return declarationVisible(api, *type.Interface()->syntax);
             if (type.Kind() == SemanticTypeKind::NamedError) {
                 const auto found = errors.find(&type.Family());
                 return found == errors.end() ||
@@ -975,9 +1070,20 @@ void SemanticAnalyzer::ValidateExports(const core::CompilationUnit& unit) {
             Report(diagnostics::DiagnosticCode::PrivateAccess, range, message);
         }
     };
+    for (const auto& interfaceType : _model._interfaces) {
+        if (!interfaceType->syntax->exported &&
+            !interfaceType->syntax->quiverVisible)
+            continue;
+        for (const auto& parent : interfaceType->parents)
+            check(SemanticType(parent.type), parent.range,
+                  *interfaceType->syntax);
+    }
     for (const auto& structure : _model._structures) {
         if (!structure->syntax->exported && !structure->syntax->quiverVisible)
             continue;
+        for (const auto& conformance : structure->conformances)
+            check(SemanticType(conformance.type), conformance.range,
+                  *structure->syntax);
         for (const auto& field : structure->fields)
             if (!field.syntax->IsPrivate())
                 check(field.type, field.syntax->Range(), *structure->syntax);
@@ -997,6 +1103,9 @@ void SemanticAnalyzer::ValidateExports(const core::CompilationUnit& unit) {
         if (!enumeration->syntax->exported &&
             !enumeration->syntax->quiverVisible)
             continue;
+        for (const auto& conformance : enumeration->conformances)
+            check(SemanticType(conformance.type), conformance.range,
+                  *enumeration->syntax);
         for (const auto& [name, methods] : enumeration->methods)
             for (const FunctionSymbol* method : methods) {
                 if (method->IsPrivate()) continue;
@@ -1048,6 +1157,9 @@ const Symbol* SemanticAnalyzer::AddSymbol(std::unique_ptr<Symbol> symbol,
     if (declaration.Kind() == core::AstNodeKind::StructureDeclaration)
         localName =
             static_cast<const core::StructureDeclaration&>(declaration).Name();
+    else if (declaration.Kind() == core::AstNodeKind::InterfaceDeclaration)
+        localName =
+            static_cast<const core::InterfaceDeclaration&>(declaration).Name();
     else if (declaration.Kind() == core::AstNodeKind::EnumDeclaration)
         localName =
             static_cast<const core::EnumDeclaration&>(declaration).Name();
@@ -1072,6 +1184,7 @@ const Symbol* SemanticAnalyzer::AddSymbol(std::unique_ptr<Symbol> symbol,
     const bool topLevel =
         declaration.Kind() == core::AstNodeKind::FunctionDeclaration ||
         declaration.Kind() == core::AstNodeKind::StructureDeclaration ||
+        declaration.Kind() == core::AstNodeKind::InterfaceDeclaration ||
         declaration.Kind() == core::AstNodeKind::EnumDeclaration ||
         declaration.Kind() == core::AstNodeKind::ErrorDeclaration ||
         declaration.Kind() == core::AstNodeKind::CallableTypeDeclaration ||
@@ -1152,7 +1265,7 @@ const Symbol* SemanticAnalyzer::AddSymbol(std::unique_ptr<Symbol> symbol,
                         }))
             Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
                    result->DeclarationRange(),
-                   "duplicate declaration of '" + result->Name() + "'");
+                   "duplicate declaration of '" + localName + "'");
         return nullptr;
     }
     return result;
@@ -1166,12 +1279,20 @@ SemanticType SemanticAnalyzer::ResolveTypeSyntax(const core::TypeNode& type) {
         if (symbol == nullptr || (symbol->Kind() != SymbolKind::ErrorType &&
                                   symbol->Kind() != SymbolKind::EnumType &&
                                   symbol->Kind() != SymbolKind::StructureType &&
-                                  symbol->Kind() != SymbolKind::CallableType)) {
+                                  symbol->Kind() != SymbolKind::InterfaceType &&
+                                  symbol->Kind() != SymbolKind::CallableType &&
+                                  symbol->Kind() != SymbolKind::TypeBinding)) {
             if (!ReportInaccessibleImport(type.Name(), type.Range()))
                 Report(diagnostics::DiagnosticCode::UnknownType, type.Range(),
                        "unknown type '" + type.Name() + "'");
             return SemanticType::Error();
         }
+        const std::size_t textualLength =
+            type.Name().size() + (type.IsConst() ? 6 : 0);
+        // Compiler-generated type syntax reuses the enclosing source range.
+        // Only index ranges that can represent the actual written type name.
+        if (type.Range().Length() == textualLength)
+            _model._typeBindings.emplace(&type, symbol);
         return type.IsConst() ? symbol->Type().WithConst() : symbol->Type();
     }
     if (type.TypeForm() == core::TypeKind::Primitive)
@@ -1200,8 +1321,69 @@ SemanticType SemanticAnalyzer::ResolveTypeSyntax(const core::TypeNode& type) {
             ? SemanticTypeKind::Reference
         : type.TypeForm() == core::TypeKind::Array ? SemanticTypeKind::Array
                                                    : SemanticTypeKind::Slice;
+    const std::optional<std::uint64_t> length =
+        type.TypeForm() == core::TypeKind::Array
+            ? ResolveArrayLength(type.Length(), type.LengthName(),
+                                 type.LengthRange())
+            : std::optional<std::uint64_t>{0};
     return SemanticType(kind, ResolveTypeSyntax(*type.Target()), type.IsConst(),
-                        type.Length());
+                        length.value_or(0));
+}
+
+std::optional<std::uint64_t> SemanticAnalyzer::ResolveArrayLength(
+    std::uint64_t literal, const std::string& name,
+    source::SourceRange range) {
+    if (name.empty()) return literal;
+    if (ReportAmbiguousImport(name, range)) return std::nullopt;
+    const Symbol* symbol = _currentScope->Lookup(name);
+    if (symbol == nullptr || symbol->Kind() != SymbolKind::ModuleConstant) {
+        if (!ReportInaccessibleImport(name, range))
+            Report(diagnostics::DiagnosticCode::InvalidArrayLength, range,
+                   "array length '" + name +
+                       "' is not an integer module constant");
+        return std::nullopt;
+    }
+    const SemanticType type = symbol->Type().WithoutConst();
+    if (!type.IsInteger()) {
+        Report(diagnostics::DiagnosticCode::InvalidArrayLength, range,
+               "array length constant '" + name +
+                   "' must have an integer type, found '" + type.Name() +
+                   "'");
+        return std::nullopt;
+    }
+    const core::ModuleConstantDeclaration* declaration =
+        _model.ModuleConstantFor(*symbol);
+    const std::optional<CompileTimeValue> value =
+        declaration ? EvaluateCompileTimeValue(declaration->Initializer(),
+                                               _model)
+                    : std::nullopt;
+    const std::uint64_t* bits =
+        value ? std::get_if<std::uint64_t>(&value->value) : nullptr;
+    if (bits == nullptr) {
+        Report(diagnostics::DiagnosticCode::InvalidArrayLength, range,
+               "array length constant '" + name +
+                   "' does not have a valid compile-time integer value");
+        return std::nullopt;
+    }
+    unsigned width = 64;
+    if (type.Kind() == SemanticTypeKind::I8 ||
+        type.Kind() == SemanticTypeKind::U8)
+        width = 8;
+    else if (type.Kind() == SemanticTypeKind::I16 ||
+             type.Kind() == SemanticTypeKind::U16)
+        width = 16;
+    else if (type.Kind() == SemanticTypeKind::I32 ||
+             type.Kind() == SemanticTypeKind::U32)
+        width = 32;
+    const bool signedType = type.Kind() >= SemanticTypeKind::I8 &&
+                            type.Kind() <= SemanticTypeKind::ISize;
+    if (signedType && (*bits & (std::uint64_t{1} << (width - 1))) != 0) {
+        Report(diagnostics::DiagnosticCode::InvalidArrayLength, range,
+               "array length constant '" + name +
+                   "' must be nonnegative");
+        return std::nullopt;
+    }
+    return *bits;
 }
 
 void SemanticAnalyzer::DeclareCallableTypes(const core::CompilationUnit& unit) {
@@ -1623,21 +1805,46 @@ void SemanticAnalyzer::AnalyzeDestructure(
                statement.Range(),
                "short destructuring declaration requires at least one new "
                "variable");
-    const SemanticType value =
-        AnalyzeExpression(statement.Value(), SemanticType(expected));
-    if (value.Kind() != SemanticTypeKind::Tuple) {
+    const core::Expression* operation = &statement.Value();
+    while (operation->Kind() == core::AstNodeKind::ParenthesizedExpression)
+        operation =
+            &static_cast<const core::ParenthesizedExpression*>(operation)
+                 ->Inner();
+    const SemanticType value = AnalyzeImmediateAsync(
+        statement.Value(), SemanticType(expected), AsyncResultUse::Destructure);
+    const bool checked = value.Kind() == SemanticTypeKind::CheckedAsyncResult;
+    if (!checked && value.Kind() != SemanticTypeKind::Tuple) {
         if (!value.IsError())
             Report(diagnostics::DiagnosticCode::InvalidDestructure,
                    statement.Value().Range(),
                    "destructuring requires a tuple value");
         return;
     }
+    if (checked &&
+        (!statement.IsInferred() || statement.Bindings().size() != 2 ||
+         targets[0] || targets[1] || statement.Bindings()[0]->Name() == "_" ||
+         statement.Bindings()[1]->Name() == "_")) {
+        Report(
+            diagnostics::DiagnosticCode::InvalidAsync, statement.Range(),
+            "checked async results require two fresh named bindings: value, "
+            "error := operation; check error against none before using value");
+        return;
+    }
+    const std::vector<SemanticType> elements =
+        checked ? std::vector<SemanticType>{*value.Target(),
+                                            SemanticType(
+                                                SemanticTypeKind::ErrorValue)}
+                : value.Elements();
     if (value.IsImmovable())
         Report(diagnostics::DiagnosticCode::NonCopyableValue,
                statement.Value().Range(),
-               "an immovable tuple cannot be destructured");
-    else
+               checked ? "an immovable async completion cannot be destructured"
+                       : "an immovable tuple cannot be destructured");
+    else if (!checked)
         CheckTransfer(statement.Value(), value);
+    else
+        _model._transfers.insert_or_assign(&statement.Value(),
+                                           TransferKind::Direct);
     const core::Expression* transferred = &statement.Value();
     while (transferred->Kind() == core::AstNodeKind::ParenthesizedExpression)
         transferred =
@@ -1666,7 +1873,7 @@ void SemanticAnalyzer::AnalyzeDestructure(
                     "cannot move '" + targets[index]->Name() + "' into itself");
         }
     }
-    if (statement.Bindings().size() != value.Elements().size() ||
+    if (statement.Bindings().size() != elements.size() ||
         statement.Bindings().size() < 2) {
         Report(diagnostics::DiagnosticCode::InvalidDestructure,
                statement.Range(), "destructuring arity must match the tuple");
@@ -1674,7 +1881,7 @@ void SemanticAnalyzer::AnalyzeDestructure(
     }
     for (std::size_t i = 0; i < statement.Bindings().size(); ++i) {
         const auto& binding = *statement.Bindings()[i];
-        const SemanticType actual = value.Elements()[i];
+        const SemanticType actual = elements[i];
         const SemanticType type =
             expected[i].IsError() ? actual.WithoutConst() : expected[i];
         if (!IsAssignable(type, actual))
@@ -1691,6 +1898,13 @@ void SemanticAnalyzer::AnalyzeDestructure(
         if (target != nullptr)
             _model._destructureTargets.emplace(&binding, target);
     }
+    if (checked)
+        _model._checkedAsyncResults.emplace(
+            &statement,
+            CheckedAsyncResult{
+                _model.DestructureTarget(*statement.Bindings()[0]),
+                _model.DestructureTarget(*statement.Bindings()[1]),
+                operation->Kind() == core::AstNodeKind::SpawnExpression});
 }
 
 void SemanticAnalyzer::RegisterBuiltIns() {
@@ -1773,14 +1987,6 @@ void SemanticAnalyzer::RegisterBuiltIns() {
         _model._symbols.push_back(std::move(function));
     }
     {
-        auto function = std::make_unique<FunctionSymbol>(
-            "__json_slice_append", SemanticType(SemanticTypeKind::Void),
-            std::vector<SemanticType>{}, source::SourceRange{},
-            BuiltInFunction::JsonSliceAppend);
-        (void)_currentScope->Declare(*function);
-        _model._symbols.push_back(std::move(function));
-    }
-    {
         auto signature = std::make_shared<CallableSignature>();
         signature->result = SemanticType(SemanticTypeKind::Void);
         signature->isUnsafe = true;
@@ -1798,6 +2004,16 @@ void SemanticAnalyzer::RegisterBuiltIns() {
     auto error = std::make_unique<Symbol>(SymbolKind::ErrorType, family->name,
                                           SemanticType(family),
                                           source::SourceRange{}, false);
+    (void)_currentScope->Declare(*error);
+    _model._symbols.push_back(std::move(error));
+
+    family = std::make_shared<ErrorFamily>();
+    family->name = "SliceError";
+    family->displayName = family->name;
+    family->variants = {"Full"};
+    error = std::make_unique<Symbol>(SymbolKind::ErrorType, family->name,
+                                     SemanticType(family),
+                                     source::SourceRange{}, false);
     (void)_currentScope->Declare(*error);
     _model._symbols.push_back(std::move(error));
 
@@ -1841,6 +2057,27 @@ void SemanticAnalyzer::RegisterErrorTypes(const core::CompilationUnit& unit) {
                                            SemanticType(std::move(family)),
                                            error.NameRange(), false),
                   error);
+    }
+}
+
+void SemanticAnalyzer::RegisterInterfaces(const core::CompilationUnit& unit) {
+    for (const auto& declaration : unit.Declarations()) {
+        if (declaration->Kind() != core::AstNodeKind::InterfaceDeclaration)
+            continue;
+        const auto& syntax =
+            static_cast<const core::InterfaceDeclaration&>(*declaration);
+        SetSource(syntax.sourceId);
+        auto interfaceType = std::make_unique<InterfaceType>();
+        interfaceType->name = TopName(syntax, syntax.Name());
+        interfaceType->displayName = syntax.specializationName.empty()
+                                         ? syntax.Name()
+                                         : syntax.specializationName;
+        interfaceType->syntax = &syntax;
+        AddSymbol(std::make_unique<InterfaceSymbol>(
+                      TopName(syntax, syntax.Name()), interfaceType.get(),
+                      syntax.NameRange()),
+                  syntax);
+        _model._interfaces.push_back(std::move(interfaceType));
     }
 }
 
@@ -2019,17 +2256,16 @@ void SemanticAnalyzer::RegisterFunctions(const core::CompilationUnit& unit) {
 void SemanticAnalyzer::RegisterFunction(
     const core::FunctionDeclaration& function, bool generated) {
     SetSource(function.sourceId);
+    if (function.IsAsync() && function.IsExtern())
+        Report(diagnostics::DiagnosticCode::InvalidAsync, function.NameRange(),
+               "async extern functions are outside the initial "
+               "single-threaded interoperability boundary");
     if (function.HasVariadicPack()) {
         if (!function.genericParameters.empty() ||
             !function.ownerParameters.empty())
             Report(diagnostics::DiagnosticCode::InvalidVariadic,
                    function.VariadicPackRange(),
                    "variadic forwarding functions cannot be generic");
-        if (!function.Owner().empty())
-            Report(diagnostics::DiagnosticCode::InvalidVariadic,
-                   function.VariadicPackRange(),
-                   "variadic forwarding is currently limited to free "
-                   "functions");
         if (function.IsExtern())
             Report(diagnostics::DiagnosticCode::InvalidVariadic,
                    function.VariadicPackRange(),
@@ -2049,17 +2285,23 @@ void SemanticAnalyzer::RegisterFunction(
     }
     StructureType* owner = nullptr;
     EnumType* enumOwner = nullptr;
+    InterfaceType* interfaceOwner = nullptr;
     if (!function.Owner().empty()) {
         const Symbol* type = _currentScope->Lookup(function.Owner());
         if (!type || (type->Kind() != SymbolKind::StructureType &&
-                      type->Kind() != SymbolKind::EnumType)) {
+                      type->Kind() != SymbolKind::EnumType &&
+                      type->Kind() != SymbolKind::InterfaceType)) {
             Report(diagnostics::DiagnosticCode::UnknownType,
                    function.NameRange(),
-                   "unknown structure or enum '" + function.Owner() + "'");
+                   "unknown structure, enum, or interface '" +
+                       function.Owner() + "'");
         } else if (type->Kind() == SymbolKind::StructureType)
             owner = const_cast<StructureType*>(type->Type().Structure());
-        else
+        else if (type->Kind() == SymbolKind::EnumType)
             enumOwner = const_cast<EnumType*>(type->Type().Enum());
+        else
+            interfaceOwner =
+                const_cast<InterfaceType*>(type->Type().Interface());
     }
     std::vector<SemanticType> parameterTypes;
     std::vector<core::OwnershipContract> parameterContracts;
@@ -2095,10 +2337,15 @@ void SemanticAnalyzer::RegisterFunction(
                  receiverTarget.Kind() == SemanticTypeKind::Structure &&
                  receiverTarget.Structure() == owner) ||
                 (enumOwner && receiverTarget.Kind() == SemanticTypeKind::Enum &&
-                 receiverTarget.Enum() == enumOwner);
-            receiver = (owner || enumOwner) && parameterTypes.empty() &&
+                 receiverTarget.Enum() == enumOwner) ||
+                (interfaceOwner &&
+                 receiverTarget.Kind() == SemanticTypeKind::Interface &&
+                 receiverTarget.Interface() == interfaceOwner);
+            receiver = (owner || enumOwner || interfaceOwner) &&
+                       parameterTypes.empty() &&
                        (type.Kind() == SemanticTypeKind::Structure ||
                         type.Kind() == SemanticTypeKind::Enum ||
+                        type.Kind() == SemanticTypeKind::Interface ||
                         type.Kind() == SemanticTypeKind::Reference ||
                         type.Kind() == SemanticTypeKind::Pointer) &&
                        matchingOwner;
@@ -2106,7 +2353,7 @@ void SemanticAnalyzer::RegisterFunction(
                 Report(diagnostics::DiagnosticCode::InvalidMember,
                        parameter->Range(),
                        "self must be the first parameter and own, borrow, or "
-                       "point to the owning structure or enum");
+                       "point to the owning structure, enum, or interface");
         }
         parameterTypes.push_back(type);
         parameterContracts.push_back(parameter->Type().Contract());
@@ -2247,31 +2494,111 @@ void SemanticAnalyzer::RegisterFunction(
                    function.NameRange(),
                    "extern declarations using raw pointers must be unsafe");
     }
+    CallableSignature callableSignature{
+        returnType,
+        parameterTypes,
+        parameterContracts,
+        ResultContracts(function.ReturnType()),
+        borrowSourceIndices,
+        function.IsUnsafe(),
+        function.HasModifier(core::FunctionModifier::Once),
+        function.IsCrashable(),
+        function.IsAsync()};
+    const MethodVisibility methodVisibility =
+        function.HasModifier(core::FunctionModifier::Protected)
+            ? MethodVisibility::Protected
+            : MethodVisibility::Public;
+    const MethodContract candidate = NormalizeMethodContract(
+        function.Name(), callableSignature, receiver,
+        function.HasVariadicPack(), function.BorrowsVariadicPack(),
+        methodVisibility);
+    MethodContract* interfaceDeclaration = nullptr;
+    const MethodContract* inheritedContract = nullptr;
+    if (interfaceOwner) {
+        for (MethodContract& contract : interfaceOwner->declaredMethods)
+            if (contract.key == candidate.key) {
+                interfaceDeclaration = &contract;
+                inheritedContract = &contract;
+                break;
+            }
+    } else {
+        const auto findContract = [&](const auto& conformances) {
+            const MethodContract* result = nullptr;
+            for (const auto& conformance : conformances)
+                for (const MethodContract* contract : conformance.type->methods)
+                    if (contract->key == candidate.key && result == nullptr)
+                        result = contract;
+            return result;
+        };
+        if (owner)
+            inheritedContract = findContract(owner->conformances);
+        else if (enumOwner)
+            inheritedContract = findContract(enumOwner->conformances);
+    }
+
+    if (function.HasModifier(core::FunctionModifier::Private) &&
+        function.HasModifier(core::FunctionModifier::Protected))
+        Report(diagnostics::DiagnosticCode::InvalidMember, function.NameRange(),
+               "a method cannot be both private and protected");
+    if (function.HasModifier(core::FunctionModifier::Protected) &&
+        inheritedContract == nullptr)
+        Report(diagnostics::DiagnosticCode::InvalidInterface,
+               function.NameRange(),
+               "protected concrete methods must continue a protected "
+               "interface method");
+    if (interfaceOwner && interfaceDeclaration == nullptr)
+        Report(diagnostics::DiagnosticCode::InvalidInterface,
+               function.NameRange(),
+               "interface method body has no matching declaration on '" +
+                   interfaceOwner->displayName + "'");
+    if (inheritedContract != nullptr) {
+        if (!candidate.SameContract(*inheritedContract) ||
+            function.HasModifier(core::FunctionModifier::Private))
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "method '" + function.Name() +
+                       "' does not match the complete interface contract");
+        if (!function.genericParameters.empty())
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "an interface method implementation cannot introduce "
+                   "generic parameters");
+        if (!interfaceOwner &&
+            inheritedContract->category == core::MethodCategory::Final)
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "final interface method '" + function.Name() +
+                       "' cannot be overridden");
+        if (interfaceOwner &&
+            interfaceDeclaration->category == core::MethodCategory::Virtual)
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "virtual interface method '" + function.Name() +
+                       "' cannot have a body");
+    }
+
     const bool lifecycle =
         !function.IsCrashable() && owner &&
         (function.Name() == "init" || function.Name() == "zero" ||
          function.Name() == "tear");
-    const JsonStructureMetadata* jsonMetadata =
-        owner ? _model.JsonMetadataFor(*owner->syntax) : nullptr;
-    const bool jsonWriter = !function.IsCrashable() && jsonMetadata &&
-                            function.Name() == "writeJson";
-    const bool jsonFacade =
-        !function.IsCrashable() && jsonMetadata && function.Name() == "json";
-    const bool jsonReader = !function.IsCrashable() && jsonMetadata &&
-                            jsonMetadata->reader &&
-                            function.Name() == "readJson";
-    const bool jsonFactory = !function.IsCrashable() && jsonMetadata &&
-                             jsonMetadata->reader &&
-                             function.Name() == "fromJson";
+    const bool compilerOverride = lifecycle && !generated;
+    const bool interfaceOverride =
+        inheritedContract != nullptr &&
+        ((!interfaceOwner) ||
+         (interfaceOwner && interfaceDeclaration->inherited != nullptr));
     if (function.HasModifier(core::FunctionModifier::Override) !=
-        ((lifecycle || jsonWriter || jsonFacade || jsonReader || jsonFactory) &&
-         !generated))
-        Report(diagnostics::DiagnosticCode::InvalidLifecycle,
+        (compilerOverride || interfaceOverride))
+        Report(inheritedContract || interfaceOwner
+                   ? diagnostics::DiagnosticCode::InvalidInterface
+                   : diagnostics::DiagnosticCode::InvalidLifecycle,
                function.NameRange(),
-               "override is required exactly when replacing a "
-               "compiler-generated method");
+               inheritedContract || interfaceOwner
+                   ? "override is required exactly when implementing or "
+                     "replacing an inherited interface method"
+                   : "override is required exactly when replacing a "
+                     "compiler-generated method");
     if (function.HasModifier(core::FunctionModifier::Private) && !owner &&
-        !enumOwner)
+        !enumOwner && !interfaceOwner)
         Report(diagnostics::DiagnosticCode::InvalidMember, function.NameRange(),
                "private requires a structure or enum method");
     if (lifecycle && function.Name() == "init" &&
@@ -2296,95 +2623,16 @@ void SemanticAnalyzer::RegisterFunction(
          parameterTypes[0].Target()->IsConst()))
         Report(diagnostics::DiagnosticCode::InvalidLifecycle, function.Range(),
                "tear must return void and take only &self");
-    if (jsonWriter) {
-        const bool validReceiver =
-            receiver && parameterTypes.size() == 2 &&
-            parameterTypes[0].Kind() == SemanticTypeKind::Reference &&
-            parameterTypes[0].Target()->IsConst();
-        const bool validWriter =
-            parameterTypes.size() == 2 && jsonMetadata->writer &&
-            parameterTypes[1].Kind() == SemanticTypeKind::Reference &&
-            !parameterTypes[1].Target()->IsConst() &&
-            parameterTypes[1].Target()->Kind() == SemanticTypeKind::Structure &&
-            parameterTypes[1].Target()->Structure() == jsonMetadata->writer;
-        if (function.IsUnsafe() ||
-            function.HasModifier(core::FunctionModifier::Private) ||
-            returnType.Kind() != SemanticTypeKind::ErrorValue ||
-            !validReceiver || !validWriter)
-            Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                   function.Range(),
-                   "writeJson override must be safe, public, return error, "
-                   "and take &const self and the mutable @json Writer");
-    }
-    if (jsonFacade) {
-        const bool validReceiver =
-            receiver && parameterTypes.size() == 1 &&
-            parameterTypes[0].Kind() == SemanticTypeKind::Reference &&
-            parameterTypes[0].Target()->IsConst();
-        const bool validResult =
-            returnType.Kind() == SemanticTypeKind::Tuple &&
-            returnType.Elements().size() == 2 &&
-            returnType.Elements()[0].Kind() == SemanticTypeKind::OwnedSlice &&
-            returnType.Elements()[0].Target()->Kind() == SemanticTypeKind::U8 &&
-            returnType.Elements()[1].Kind() == SemanticTypeKind::ErrorValue;
-        if (function.IsUnsafe() ||
-            function.HasModifier(core::FunctionModifier::Private) ||
-            !validReceiver || !validResult)
-            Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                   function.Range(),
-                   "json override must be safe, public, take &const self, "
-                   "and return (own []u8, error)");
-    }
-    if (jsonReader) {
-        const bool validReceiver =
-            receiver && parameterTypes.size() == 2 &&
-            parameterTypes[0].Kind() == SemanticTypeKind::Reference &&
-            !parameterTypes[0].Target()->IsConst();
-        const bool validReader =
-            parameterTypes.size() == 2 && jsonMetadata->reader &&
-            parameterTypes[1].Kind() == SemanticTypeKind::Reference &&
-            !parameterTypes[1].Target()->IsConst() &&
-            parameterTypes[1].Target()->Kind() == SemanticTypeKind::Structure &&
-            parameterTypes[1].Target()->Structure() == jsonMetadata->reader;
-        if (function.IsUnsafe() ||
-            function.HasModifier(core::FunctionModifier::Private) ||
-            returnType.Kind() != SemanticTypeKind::ErrorValue ||
-            !validReceiver || !validReader)
-            Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                   function.Range(),
-                   "readJson override must be safe, public, return error, "
-                   "and take &self and the mutable @json Reader");
-    }
-    if (jsonFactory) {
-        const bool validParameter =
-            !receiver && parameterTypes.size() == 1 &&
-            parameterTypes[0].Kind() == SemanticTypeKind::Slice &&
-            parameterTypes[0].Target()->Kind() == SemanticTypeKind::U8 &&
-            parameterTypes[0].Target()->IsConst();
-        const bool validResult =
-            returnType.Kind() == SemanticTypeKind::Tuple &&
-            returnType.Elements().size() == 2 &&
-            returnType.Elements()[0].WithoutConst() == SemanticType(owner) &&
-            returnType.Elements()[1].Kind() == SemanticTypeKind::ErrorValue;
-        if (function.IsUnsafe() ||
-            function.HasModifier(core::FunctionModifier::Private) ||
-            !validParameter || !validResult)
-            Report(
-                diagnostics::DiagnosticCode::InvalidDecoration,
-                function.Range(),
-                "fromJson override must be safe, public, receiver-less, take "
-                "[]const u8, and return its structure type with error");
-    }
     if (enumOwner && !function.IsCrashable() &&
         (function.Name() == "init" || function.Name() == "zero" ||
          function.Name() == "tear"))
         Report(diagnostics::DiagnosticCode::InvalidLifecycle, function.Range(),
                "enum lifecycle is compiler-defined; init, zero, and tear are "
                "reserved");
-    if ((owner || enumOwner) && function.exported)
+    if ((owner || enumOwner || interfaceOwner) && function.exported)
         Report(diagnostics::DiagnosticCode::InvalidMember, function.Range(),
                "export the owning type, not individual member functions");
-    if ((owner || enumOwner) && function.quiverVisible)
+    if ((owner || enumOwner || interfaceOwner) && function.quiverVisible)
         Report(diagnostics::DiagnosticCode::InvalidMember, function.Range(),
                "member functions cannot be marked quiver; visibility comes "
                "from the owning type");
@@ -2394,24 +2642,27 @@ void SemanticAnalyzer::RegisterFunction(
     if (enumOwner && enumOwner->syntax->moduleId != function.moduleId)
         Report(diagnostics::DiagnosticCode::PrivateAccess, function.Range(),
                "methods must be defined in their enum's module");
+    if (interfaceOwner && interfaceOwner->syntax->moduleId != function.moduleId)
+        Report(diagnostics::DiagnosticCode::PrivateAccess, function.Range(),
+               "methods must be defined in their interface's module");
     std::string name = owner       ? owner->name + "::" + function.Name()
                        : enumOwner ? enumOwner->name + "::" + function.Name()
-                                   : TopName(function, function.Name());
+                       : interfaceOwner
+                           ? interfaceOwner->name + "::" + function.Name()
+                           : TopName(function, function.Name());
     if (function.IsCrashable() && name != "main") name += "!";
-    auto signature = std::make_shared<const CallableSignature>(
-        CallableSignature{returnType, parameterTypes, parameterContracts,
-                          ResultContracts(function.ReturnType()),
-                          borrowSourceIndices, function.IsUnsafe(),
-                          function.HasModifier(core::FunctionModifier::Once),
-                          function.IsCrashable()});
-    const auto* symbol = static_cast<const FunctionSymbol*>(AddSymbol(
-        std::make_unique<FunctionSymbol>(
-            name, std::move(signature), function.NameRange(),
-            BuiltInFunction::None, owner,
-            function.HasModifier(core::FunctionModifier::Private), receiver,
-            function.IsExtern(), function.IsExtern() ? function.Name() : "",
-            enumOwner, &function, function.BorrowsVariadicPack()),
-        function));
+    auto signature =
+        std::make_shared<const CallableSignature>(callableSignature);
+    const auto* symbol = static_cast<const FunctionSymbol*>(
+        AddSymbol(std::make_unique<FunctionSymbol>(
+                      name, std::move(signature), function.NameRange(),
+                      BuiltInFunction::None, owner,
+                      function.HasModifier(core::FunctionModifier::Private),
+                      receiver, function.IsExtern(),
+                      function.IsExtern() ? function.Name() : "", enumOwner,
+                      &function, function.BorrowsVariadicPack(), interfaceOwner,
+                      function.HasModifier(core::FunctionModifier::Protected)),
+                  function));
     if (symbol && function.HasModifier(core::FunctionModifier::Extern))
         _forbiddenZeroEffects.insert(symbol);
     if (owner && symbol) {
@@ -2439,9 +2690,11 @@ void SemanticAnalyzer::RegisterFunction(
                        "method conflicts with enum variant '" + variant.name +
                            "'");
     }
+    if (interfaceDeclaration && symbol) interfaceDeclaration->provider = symbol;
 }
 
 SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
+    const auto diagnosticsBeforeAnalysis = _diagnostics;
     _model = SemanticModel{};
     const auto diagnosticsBeforeExpansion = _diagnostics.Diagnostics().size();
     ExpandGenerics(unit, _diagnostics);
@@ -2478,6 +2731,7 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
     _quiverNames.clear();
     _entryModules.clear();
     _testModules.clear();
+    _testPairs.clear();
     _testingModule = unit.testingModule;
     _currentModule.clear();
     _currentSource.clear();
@@ -2494,7 +2748,11 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
             _sourceScopes[module.sourceId] =
                 &AddScope(_moduleScopes.at(module.id));
         if (module.entry) _entryModules.insert(module.id);
-        if (module.test) _testModules.insert(module.id);
+        if (module.test) {
+            _testModules.insert(module.id);
+            if (!module.testPair.empty())
+                _testPairs.insert_or_assign(module.id, module.testPair);
+        }
         for (const auto& import : module.imports)
             for (const auto& declaration : unit.Declarations()) {
                 if (declaration->moduleId != module.id) continue;
@@ -2509,6 +2767,11 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
                 if (declaration->Kind() ==
                     core::AstNodeKind::StructureDeclaration)
                     name = static_cast<const core::StructureDeclaration&>(
+                               *declaration)
+                               .Name();
+                if (declaration->Kind() ==
+                    core::AstNodeKind::InterfaceDeclaration)
+                    name = static_cast<const core::InterfaceDeclaration&>(
                                *declaration)
                                .Name();
                 if (declaration->Kind() == core::AstNodeKind::EnumDeclaration)
@@ -2554,22 +2817,78 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
             }
     };
     RegisterErrorTypes(unit);
+    RegisterInterfaces(unit);
     RegisterEnums(unit);
     RegisterStructures(unit);
     DeclareCallableTypes(unit);
     RegisterModuleConstants(unit);
     bindGenericAliases();
     BindImports(unit);
+    AnalyzeModuleConstants(unit);
+    ResolveNominalRelations();
+    // Interface tuple contracts may need the storage size of a structure.
+    // Complete every structure layout before validating those contracts.
     ResolveStructureFields();
+    ResolveInterfaceMethods();
     ValidateDecorations(unit);
     ResolveCallableTypes(unit);
+    RegisterBehaviors(unit);
+    const bool hasBehaviors =
+        !_behaviorBaseline && !_model._behaviorActivations.empty();
+    const auto declarationsBeforeBehaviors = unit.Declarations().size();
+    const auto aliasesBeforeBehaviors = unit.genericAliases;
+    const auto rollbackBehaviors = [&]() {
+        ReportBehaviorOrigins();
+        // Generic declarations discovered only by an aborted expansion are
+        // part of the transaction as well.
+        auto declarations = unit.TakeDeclarations();
+        declarations.resize(declarationsBeforeBehaviors);
+        for (auto& declaration : declarations)
+            unit.AddDeclaration(std::move(declaration));
+        unit.genericAliases = aliasesBeforeBehaviors;
+        // Recovery analyzes ordinary bodies without derived members. Keep the
+        // original diagnostics rather than reporting errors caused by those
+        // deliberately absent members a second time.
+        diagnostics::DiagnosticBag ignored;
+        SemanticAnalyzer baseline(ignored);
+        baseline._behaviorBaseline = true;
+        return baseline.Analyze(unit);
+    };
+    if (!_behaviorBaseline && hasBehaviors && _diagnostics.HasErrors())
+        return rollbackBehaviors();
+    if (!_behaviorBaseline) StageBehaviorConformances();
     RegisterFunctions(unit);
     bindGenericAliases();
     BindImports(unit);
-    AnalyzeModuleConstants(unit);
     GenerateInitializers();
-    GenerateJsonMethods();
     BindImports(unit);
+    if (hasBehaviors && _diagnostics.HasErrors()) return rollbackBehaviors();
+    if (_behaviorBaseline)
+        ValidateInterfaceConformance();
+    else
+        PlanBehaviors(unit);
+    if (!_diagnostics.HasErrors() &&
+        unit.Declarations().size() != declarationsBeforeBehaviors) {
+        if (_behaviorExpansionDepth >= 64) {
+            Report(diagnostics::DiagnosticCode::InvalidBehaviorExpansion,
+                   unit.Range(),
+                   "behavior/generic specialization depth exceeded");
+            return rollbackBehaviors();
+        }
+        // Newly discovered generic types/functions enter the same ordinary
+        // registration pipeline. Rebuild the private transaction to a fixed
+        // point; cached specialization identities prevent duplicate emission.
+        // Reanalysis recomputes warnings; retain only diagnostics supplied by
+        // the caller so each source diagnostic is reported once.
+        _diagnostics = diagnosticsBeforeAnalysis;
+        SemanticAnalyzer next(_diagnostics);
+        next._behaviorExpansionDepth = _behaviorExpansionDepth + 1;
+        auto result = next.Analyze(unit);
+        if (_diagnostics.HasErrors()) return rollbackBehaviors();
+        return result;
+    }
+    bindGenericAliases();
+    if (hasBehaviors && _diagnostics.HasErrors()) return rollbackBehaviors();
     ValidateExports(unit);
     for (const auto& structure : _model._structures)
         for (const auto& field : structure->fields)
@@ -2615,18 +2934,21 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
         if (declaration->Kind() == core::AstNodeKind::FunctionDeclaration)
             AnalyzeDefaultArguments(
                 static_cast<const core::FunctionDeclaration&>(*declaration));
-    for (const std::unique_ptr<core::Declaration>& declaration :
-         unit.Declarations())
-        if (declaration->Kind() == core::AstNodeKind::FunctionDeclaration &&
-            static_cast<const core::FunctionDeclaration&>(*declaration)
-                .HasVariadicPack())
-            AnalyzeFunction(
-                static_cast<const core::FunctionDeclaration&>(*declaration));
-    for (const auto& declaration : unit.Declarations()) {
-        if (declaration->Kind() != core::AstNodeKind::FunctionDeclaration)
-            continue;
-        const auto& syntax =
-            static_cast<const core::FunctionDeclaration&>(*declaration);
+    std::vector<const core::FunctionDeclaration*> variadicFunctions;
+    for (const auto& declaration : unit.Declarations())
+        if (declaration->Kind() == core::AstNodeKind::FunctionDeclaration) {
+            const auto* function =
+                static_cast<const core::FunctionDeclaration*>(
+                    declaration.get());
+            if (function->HasVariadicPack())
+                variadicFunctions.push_back(function);
+        }
+    for (const auto& function : _model._generatedFunctions)
+        if (function->HasVariadicPack())
+            variadicFunctions.push_back(function.get());
+    for (const auto* function : variadicFunctions) AnalyzeFunction(*function);
+    for (const auto* function : variadicFunctions) {
+        const auto& syntax = *function;
         if (!syntax.HasVariadicPack()) continue;
         const auto* start =
             static_cast<const FunctionSymbol*>(_model.DeclaredSymbol(syntax));
@@ -2645,7 +2967,11 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
                 "variadic forwarding cycle involving '" + start->Name() + "'");
     }
     for (const auto& function : _model._generatedFunctions)
-        AnalyzeFunction(*function);
+        if (!function->HasVariadicPack()) AnalyzeFunction(*function);
+    if (hasBehaviors) {
+        ValidateBehaviorProjections();
+        if (_diagnostics.HasErrors()) return rollbackBehaviors();
+    }
     for (const std::unique_ptr<core::Declaration>& declaration :
          unit.Declarations()) {
         if (declaration->Kind() == core::AstNodeKind::FunctionDeclaration) {
@@ -2660,6 +2986,7 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
     for (std::size_t index = 0; index < _model._anonymousFunctions.size();
          ++index)
         AnalyzeFunction(*_model._anonymousFunctions[index]);
+    ResolveInterfaceVariadicShapeTargets();
     ClassifyTrivialZeros(unit);
     _zeroTrivialityKnown = true;
     for (const auto& [declaration, type] : _implicitDefaults) {
@@ -2678,7 +3005,33 @@ SemanticModel SemanticAnalyzer::Analyze(core::CompilationUnit& unit) {
     WarnForCrashlessFunctions();
     if (!_diagnostics.HasErrors())
         AnalyzeAllocations(unit, _model, _diagnostics);
+    // Production async lowering accepts only plans published after complete
+    // semantic, ownership, allocation, and borrow validation.
+    const bool canPlanAsync = !_diagnostics.HasErrors();
+    if (canPlanAsync) {
+        for (const auto& symbol : _model.Symbols()) {
+            if (symbol->Kind() != SymbolKind::Function) continue;
+            const auto& callable = static_cast<const FunctionSymbol&>(*symbol);
+            const auto* function = callable.Declaration();
+            if (!function || !callable.IsAsync() || function->IsExtern() ||
+                function->HasVariadicPack())
+                continue;
+            auto plan = std::make_shared<AsyncFramePlan>(
+                BuildAsyncFramePlan(*function, _model));
+            const auto errors = VerifyAsyncFramePlan(*plan, _model);
+            if (errors.empty())
+                _model._asyncPlans.emplace(function, std::move(plan));
+            else {
+                SetSource(function->sourceId);
+                Report(diagnostics::DiagnosticCode::InvalidAsync,
+                       function->NameRange(),
+                       "invalid internal async frame plan: " + errors.front());
+            }
+        }
+    }
     ReportGenericOrigins(unit, _diagnostics);
+    ReportBehaviorOrigins();
+    if (hasBehaviors && _diagnostics.HasErrors()) return rollbackBehaviors();
     _currentScope = nullptr;
     _currentFunction = nullptr;
     return std::move(_model);
@@ -2703,7 +3056,9 @@ void SemanticAnalyzer::AnalyzeDefaultArguments(
             function.Parameters()[index]->DefaultValue();
         if (value == nullptr) continue;
         const SemanticType expected = functionSymbol->ParameterTypes()[index];
+        _inDefaultArgument = true;
         const SemanticType actual = AnalyzeExpression(*value, expected);
+        _inDefaultArgument = false;
         CheckTransfer(*value, expected,
                       functionSymbol->ParameterContract(index) ==
                           core::OwnershipContract::Own);
@@ -2740,7 +3095,9 @@ void SemanticAnalyzer::AnalyzeFunction(
                        "immovable structure parameters must be borrowed");
     _positions.clear();
     _localStringBorrows.clear();
+    _pendingTryPropagations.clear();
     _loopDepth = 0;
+    _peekDepth = 0;
     _inUnsafe = function.IsUnsafe();
     CollectPositions(function.Body(), 0);
 
@@ -2779,6 +3136,25 @@ void SemanticAnalyzer::AnalyzeFunction(
     }
     AnalyzeBlock(function.Body(), false);
     const ControlFlowGraph graph = BuildControlFlowGraph(function, _model);
+    for (const PendingTryPropagation& propagation :
+         _pendingTryPropagations) {
+        if (!CanReachTryPropagation(graph, *propagation.expression)) continue;
+        const bool previousUnsafe = _inUnsafe;
+        _inUnsafe = propagation.isUnsafe;
+        ValidateTryPropagation(*propagation.expression,
+                               propagation.destination, propagation.source);
+        _inUnsafe = previousUnsafe;
+    }
+    if (function.IsAsync())
+        for (const FlowNode& node : graph.nodes)
+            if (node.transfer &&
+                node.transfer->Kind() == core::AstNodeKind::JumpToStatement)
+                for (NodeId target : node.successors)
+                    if (node.scopes != graph.nodes[target].scopes)
+                        Report(diagnostics::DiagnosticCode::InvalidAsync,
+                               node.transfer->Range(),
+                               "jumpto cannot cross lexical task-scope "
+                               "boundaries in an async function");
     if (_currentFunction &&
         _currentFunction->ReturnType().Kind() != SemanticTypeKind::Void &&
         !_currentFunction->ReturnType().IsError() &&
@@ -2883,14 +3259,16 @@ void SemanticAnalyzer::AnalyzeVariadicFunction(
 
     const auto& callee =
         static_cast<const core::NameExpression&>(call.Callee());
-    const Symbol* targetBase =
-        _currentScope->Lookup(EffectName(callee.Name(), call.IsCrashable()));
-    if (targetBase == nullptr || targetBase->Kind() != SymbolKind::Function) {
+    const std::vector<const FunctionSymbol*> targets =
+        LookupFunctions(EffectName(callee.Name(), call.IsCrashable()));
+    if (targets.empty()) {
         invalid(callee.Range(), "variadic forwarding target '" + callee.Name() +
                                     "' is not a function");
         return;
     }
-    const auto* target = static_cast<const FunctionSymbol*>(targetBase);
+    _model._variadicTargetCandidates.insert_or_assign(_currentFunction,
+                                                      targets);
+    const FunctionSymbol* target = targets.front();
     ValidateCrashableCall(call.IsCrashable(), target->Signature(), target,
                           call.Range());
     if (target == _currentFunction) {
@@ -2965,6 +3343,177 @@ void SemanticAnalyzer::AnalyzeVariadicFunction(
     _model._types.insert_or_assign(&call, target->ReturnType().WithoutConst());
     _model._variadicTargets.insert_or_assign(_currentFunction, target);
     _functionCalls[_currentFunction].insert(target);
+}
+
+void SemanticAnalyzer::ResolveInterfaceVariadicShapeTargets() {
+    if (_model._interfaceVariadicShapes.empty()) return;
+
+    const auto canonicalOrigin = [](const MethodContract* contract) {
+        while (contract != nullptr && contract->inherited != nullptr)
+            contract = contract->inherited;
+        return contract;
+    };
+    const auto compatible = [](SemanticType expected, SemanticType actual,
+                               std::size_t& score) {
+        if (expected == actual ||
+            expected.WithoutConst() == actual.WithoutConst())
+            return true;
+        if (CanImplicitlyConvertInterfaceReference(actual, expected)) {
+            score += 2;
+            return true;
+        }
+        if (IsAssignable(expected, actual) || CanReborrow(expected, actual)) {
+            ++score;
+            return true;
+        }
+        return false;
+    };
+
+    using Active = std::unordered_set<const FunctionSymbol*>;
+    std::function<const FunctionSymbol*(
+        const FunctionSymbol&, const std::vector<SemanticType>&,
+        const std::vector<core::OwnershipContract>&, Active&)>
+        resolve;
+    resolve = [&](const FunctionSymbol& forwarding,
+                  const std::vector<SemanticType>& actualTypes,
+                  const std::vector<core::OwnershipContract>& actualContracts,
+                  Active& active) -> const FunctionSymbol* {
+        if (!active.insert(&forwarding).second) return nullptr;
+        const auto family = _model._variadicTargetCandidates.find(&forwarding);
+        if (family == _model._variadicTargetCandidates.end()) {
+            active.erase(&forwarding);
+            return nullptr;
+        }
+
+        struct Match final {
+            const FunctionSymbol* function;
+            std::size_t score;
+        };
+        std::vector<Match> matches;
+        for (const FunctionSymbol* candidate : family->second) {
+            if (candidate == &forwarding) continue;
+            const bool variadic = candidate->Declaration() != nullptr &&
+                                  candidate->Declaration()->HasVariadicPack();
+            const std::size_t fixed = candidate->ParameterTypes().size();
+            if (actualTypes.size() < fixed ||
+                (!variadic && actualTypes.size() != fixed))
+                continue;
+            if (candidate->IsUnsafe() && !forwarding.IsUnsafe()) continue;
+            if (!IsAssignable(forwarding.ReturnType(),
+                              candidate->ReturnType()) ||
+                !IsAssignable(candidate->ReturnType(), forwarding.ReturnType()))
+                continue;
+
+            std::size_t score = variadic ? 1 : 0;
+            bool viable = true;
+            for (std::size_t index = 0; index < fixed; ++index) {
+                if (!compatible(candidate->ParameterTypes()[index],
+                                actualTypes[index], score) ||
+                    candidate->ParameterContract(index) !=
+                        actualContracts[index]) {
+                    viable = false;
+                    break;
+                }
+            }
+            if (viable) matches.push_back({candidate, score});
+        }
+        if (matches.empty()) {
+            active.erase(&forwarding);
+            return nullptr;
+        }
+        const auto best = std::ranges::min_element(
+            matches, {}, [](const Match& match) { return match.score; });
+        if (std::ranges::count_if(matches, [&](const Match& match) {
+                return match.score == best->score;
+            }) != 1) {
+            active.erase(&forwarding);
+            return nullptr;
+        }
+        const FunctionSymbol* target = best->function;
+        if (target->Declaration() != nullptr &&
+            target->Declaration()->HasVariadicPack())
+            target = resolve(*target, actualTypes, actualContracts, active);
+        active.erase(&forwarding);
+        return target;
+    };
+
+    std::set<std::pair<const FunctionSymbol*, std::string>> seen;
+    const auto registerProvider = [&](const FunctionSymbol* provider,
+                                      const MethodContract* origin) {
+        if (provider == nullptr || origin == nullptr ||
+            provider->Declaration() == nullptr ||
+            !provider->Declaration()->HasVariadicPack())
+            return;
+        const auto family = _model._interfaceVariadicShapes.find(origin);
+        if (family == _model._interfaceVariadicShapes.end()) return;
+        for (const VariadicShape& shape : family->second) {
+            if (!seen.emplace(provider, shape.key).second) continue;
+            std::vector<SemanticType> actualTypes;
+            actualTypes.reserve(shape.parameters.size() + 1);
+            actualTypes.push_back(provider->ParameterTypes().front());
+            actualTypes.insert(actualTypes.end(), shape.parameters.begin(),
+                               shape.parameters.end());
+            std::vector<core::OwnershipContract> actualContracts;
+            actualContracts.reserve(actualTypes.size());
+            actualContracts.push_back(provider->ParameterContract(0));
+            actualContracts.insert(actualContracts.end(),
+                                   shape.parameterContracts.begin(),
+                                   shape.parameterContracts.end());
+            Active active;
+            const FunctionSymbol* target =
+                resolve(*provider, actualTypes, actualContracts, active);
+            if (target == nullptr) {
+                std::string arguments;
+                for (std::size_t index = 0; index < shape.parameters.size();
+                     ++index) {
+                    if (index != 0) arguments += ", ";
+                    arguments += shape.parameters[index].Name();
+                }
+                Report(diagnostics::DiagnosticCode::InvalidVariadic,
+                       provider->Declaration()->VariadicPackRange(),
+                       "variadic interface provider '" + provider->Name() +
+                           "' has no unique forwarding target for closed "
+                           "shape (" +
+                           arguments + ")");
+                continue;
+            }
+            _model._interfaceVariadicShapeTargets[provider].insert_or_assign(
+                shape.key, target);
+        }
+    };
+
+    for (const std::unique_ptr<InterfaceType>& interfaceType :
+         _model._interfaces)
+        for (const MethodContract& contract : interfaceType->declaredMethods)
+            if (contract.provider != nullptr)
+                registerProvider(contract.provider, canonicalOrigin(&contract));
+
+    const auto registerConcrete = [&](const auto& concrete) {
+        for (const InterfaceReference& conformance : concrete.conformances) {
+            for (const MethodContract* effective : conformance.type->methods) {
+                const MethodContract* origin = canonicalOrigin(effective);
+                if (!_model._interfaceVariadicShapes.contains(origin)) continue;
+                const std::string name =
+                    effective->key.name + (effective->isCrashable ? "!" : "");
+                const auto methods = concrete.methods.find(name);
+                if (methods == concrete.methods.end()) continue;
+                for (const FunctionSymbol* candidate : methods->second) {
+                    const MethodContract contract = MethodContractOf(
+                        *candidate, candidate->IsProtected()
+                                        ? MethodVisibility::Protected
+                                        : MethodVisibility::Public);
+                    if (contract.key == effective->key &&
+                        !candidate->IsPrivate() &&
+                        contract.SameContract(*effective))
+                        registerProvider(candidate, origin);
+                }
+            }
+        }
+    };
+    for (const std::unique_ptr<StructureType>& concrete : _model._structures)
+        registerConcrete(*concrete);
+    for (const std::unique_ptr<EnumType>& concrete : _model._enums)
+        registerConcrete(*concrete);
 }
 
 void SemanticAnalyzer::CollectPositions(const core::BlockStatement& block,
@@ -3064,6 +3613,12 @@ void SemanticAnalyzer::AnalyzeBranch(const core::ConditionalBranch& branch) {
 
 void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
     switch (statement.Kind()) {
+        case core::AstNodeKind::FieldIterationStatement:
+            Report(diagnostics::DiagnosticCode::InvalidReflectionContext,
+                   statement.Range(),
+                   "field iteration requires a structure behavior method");
+            break;
+
         case core::AstNodeKind::BlockStatement: {
             const auto& block =
                 static_cast<const core::BlockStatement&>(statement);
@@ -3095,7 +3650,8 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                 MarkDirectConstruction(_directConstructions,
                                        *variable.Initializer(), true);
                 initializerType =
-                    AnalyzeExpression(*variable.Initializer(), declaredType);
+                    AnalyzeImmediateAsync(*variable.Initializer(), declaredType,
+                                          AsyncResultUse::Binding);
                 MarkDirectConstruction(_directConstructions,
                                        *variable.Initializer(), false);
             }
@@ -3161,6 +3717,22 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                     SymbolKind::LocalVariable, variable.Name(), variableType,
                     variable.NameRange(), !variableType.IsConst()),
                 variable);
+            if (symbol != nullptr && variable.Initializer()) {
+                const core::Expression* initializer = variable.Initializer();
+                while (initializer->Kind() ==
+                       core::AstNodeKind::ParenthesizedExpression)
+                    initializer =
+                        &static_cast<const core::ParenthesizedExpression&>(
+                             *initializer)
+                             .Inner();
+                if (initializer->Kind() == core::AstNodeKind::AwaitExpression) {
+                    const auto* await =
+                        static_cast<const core::AwaitExpression*>(initializer);
+                    if (auto found = _model._awaitResults.find(await);
+                        found != _model._awaitResults.end())
+                        found->second.destination = symbol;
+                }
+            }
             if (symbol != nullptr) RecordCleanupEffects(variableType);
             if (symbol != nullptr && variable.Initializer() != nullptr &&
                 variableType.Kind() == SemanticTypeKind::StringView &&
@@ -3240,7 +3812,10 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                            "defer requires a structure method call");
                     break;
                 }
-                const std::size_t offset = function->HasReceiver() ? 1 : 0;
+                const bool qualified =
+                    _model.IsQualifiedInterfaceProviderCall(call);
+                const std::size_t offset =
+                    function->HasReceiver() && !qualified ? 1 : 0;
                 if (offset != 0 && !function->ParameterTypes().empty())
                     operands.emplace_back(&call.Receiver(),
                                           function->ParameterTypes()[0]);
@@ -3263,11 +3838,19 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                  function->BuiltIn() == BuiltInFunction::StorageRelocate ||
                  function->BuiltIn() == BuiltInFunction::StorageExtract ||
                  function->BuiltIn() == BuiltInFunction::StorageDestroy ||
-                 function->BuiltIn() == BuiltInFunction::StorageFree ||
-                 function->BuiltIn() == BuiltInFunction::JsonSliceAppend)) {
+                 function->BuiltIn() == BuiltInFunction::StorageFree)) {
                 Report(diagnostics::DiagnosticCode::InvalidDefer,
                        expression->Range(),
                        "compiler intrinsics cannot be deferred");
+                break;
+            }
+            if (_currentFunction && _currentFunction->IsAsync() &&
+                function == nullptr) {
+                Report(diagnostics::DiagnosticCode::InvalidAsync,
+                       expression->Range(),
+                       "async functions initially support defer only for "
+                       "direct synchronous functions and resolved structure "
+                       "methods");
                 break;
             }
             std::vector<const Symbol*>& captures =
@@ -3292,7 +3875,8 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
             const auto& value =
                 static_cast<const core::ExpressionStatement&>(statement)
                     .Value();
-            const SemanticType type = AnalyzeExpression(value);
+            const SemanticType type = AnalyzeImmediateAsync(
+                value, SemanticType::Error(), AsyncResultUse::Discard);
             const core::Expression* effect = &value;
             while (effect->Kind() == core::AstNodeKind::ParenthesizedExpression)
                 effect =
@@ -3319,7 +3903,8 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
             if (returnStatement.Value()) {
                 MarkDirectConstruction(_directConstructions,
                                        *returnStatement.Value(), true);
-                actual = AnalyzeExpression(*returnStatement.Value(), expected);
+                actual = AnalyzeImmediateAsync(
+                    *returnStatement.Value(), expected, AsyncResultUse::Return);
                 MarkDirectConstruction(_directConstructions,
                                        *returnStatement.Value(), false);
             }
@@ -3469,6 +4054,10 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                 Report(diagnostics::DiagnosticCode::InvalidStructure,
                        statement.Range(),
                        "jumpto cannot cross construction boundaries");
+            if (_peekDepth)
+                Report(diagnostics::DiagnosticCode::InvalidStructure,
+                       statement.Range(),
+                       "jumpto cannot leave a try peek block");
             const core::JumpToStatement& jump =
                 static_cast<const core::JumpToStatement&>(statement);
             if (_loopDepth == 0) {
@@ -3488,10 +4077,151 @@ void SemanticAnalyzer::AnalyzeStatement(const core::Statement& statement) {
                 Report(diagnostics::DiagnosticCode::InvalidStructure,
                        statement.Range(),
                        "positions inside build blocks are not supported");
+            if (_peekDepth)
+                Report(diagnostics::DiagnosticCode::InvalidStructure,
+                       statement.Range(),
+                       "positions inside try peek blocks are not supported");
             break;
         default:
             break;
     }
+}
+
+SemanticType SemanticAnalyzer::AnalyzeTry(
+    const core::TryExpression& expression) {
+    if (_peekDepth)
+        Report(diagnostics::DiagnosticCode::InvalidStructure,
+               expression.Range(),
+               "try cannot propagate from inside a try peek block; inspect "
+               "secondary errors explicitly");
+    const SemanticType input = AnalyzeExpression(expression.Operand());
+    const core::Expression* call = &expression.Operand();
+    while (call->Kind() == core::AstNodeKind::ParenthesizedExpression)
+        call =
+            &static_cast<const core::ParenthesizedExpression&>(*call).Inner();
+    if (call->Kind() != core::AstNodeKind::CallExpression &&
+        call->Kind() != core::AstNodeKind::MemberCallExpression) {
+        Report(diagnostics::DiagnosticCode::InvalidOperand, expression.Range(),
+               "try requires an ordinary error-returning call; use .await? for "
+               "async execution failure");
+        return SemanticType::Error();
+    }
+    const auto errorOf = [](SemanticType type) {
+        if (type.Kind() == SemanticTypeKind::Tuple && !type.Elements().empty())
+            return type.Elements().back();
+        return type;
+    };
+    const SemanticType error = errorOf(input);
+    if (!error.IsErrorValue()) {
+        if (!input.IsError())
+            Report(diagnostics::DiagnosticCode::InvalidOperand,
+                   expression.Range(),
+                   "try requires error or a tuple with a final error field");
+        return SemanticType::Error();
+    }
+    if (!_currentFunction || _buildDepth || _inDefaultArgument) {
+        Report(diagnostics::DiagnosticCode::InvalidOperand, expression.Range(),
+               "try is only permitted in a function body, outside build blocks "
+               "and default arguments");
+        return SemanticType::Error();
+    }
+    const SemanticType destination = _currentFunction->ReturnType();
+    const SemanticType destinationError = errorOf(destination);
+    if (!destinationError.IsErrorValue()) {
+        Report(diagnostics::DiagnosticCode::InvalidReturnType,
+               expression.Range(),
+               "try requires the enclosing function to return error or a tuple "
+               "with a final error field");
+        return SemanticType::Error();
+    }
+    SemanticType propagatedError = error;
+    if (expression.PeekBody() != nullptr) {
+        Scope* previousScope = _currentScope;
+        _currentScope = &AddScope(previousScope);
+        if (const auto* binding = expression.PeekBinding()) {
+            propagatedError = binding->HasExplicitType()
+                                  ? ResolveType(*binding->ExplicitType())
+                                  : error;
+            if (!propagatedError.IsErrorValue()) {
+                Report(diagnostics::DiagnosticCode::InvalidVariableType,
+                       binding->Range(),
+                       "try peek binding requires an error type");
+                propagatedError = SemanticType::Error();
+            } else if (!IsAssignable(propagatedError, error)) {
+                Report(diagnostics::DiagnosticCode::IncompatibleType,
+                       binding->Range(),
+                       "cannot inspect " + error.Name() + " as " +
+                           propagatedError.Name());
+            }
+            AddSymbol(std::make_unique<VariableSymbol>(
+                          SymbolKind::LocalVariable, binding->Name(),
+                          propagatedError, binding->NameRange(), true),
+                      *binding);
+        }
+        const std::size_t previousLoopDepth = _loopDepth;
+        _loopDepth = 0;
+        ++_peekDepth;
+        AnalyzeBlock(*expression.PeekBody(), false);
+        --_peekDepth;
+        _loopDepth = previousLoopDepth;
+        _currentScope = previousScope;
+    }
+    if (expression.PeekBody() != nullptr)
+        _pendingTryPropagations.push_back(
+            {&expression, destination, propagatedError, _inUnsafe});
+    else
+        ValidateTryPropagation(expression, destination, propagatedError);
+    if (input.IsImmovable())
+        Report(
+            diagnostics::DiagnosticCode::NonCopyableValue, expression.Range(),
+            "try cannot extract an immovable completion from a returned tuple");
+    if (input.Kind() != SemanticTypeKind::Tuple)
+        return SemanticType(SemanticTypeKind::Void);
+    std::vector<SemanticType> values(input.Elements().begin(),
+                                     input.Elements().end() - 1);
+    if (values.size() == 1) return values.front();
+    return SemanticType(std::move(values));
+}
+
+void SemanticAnalyzer::ValidateTryPropagation(
+    const core::TryExpression& expression, SemanticType destination,
+    SemanticType source) {
+    const SemanticType destinationError =
+        destination.Kind() == SemanticTypeKind::Tuple &&
+                !destination.Elements().empty()
+            ? destination.Elements().back()
+            : destination;
+    if (!source.IsError() && !IsAssignable(destinationError, source))
+        Report(diagnostics::DiagnosticCode::IncompatibleType,
+               expression.Range(),
+               "cannot propagate " + source.Name() + " into " +
+                   destinationError.Name());
+
+    // The implicit return has the same defaults and effects as (none, ...,
+    // error).
+    const auto defaultable = [&](const auto& self, SemanticType type) -> bool {
+        if (type.Kind() == SemanticTypeKind::Tuple) {
+            for (const auto& element : type.Elements())
+                if (!self(self, element)) return false;
+            return true;
+        }
+        if (type.Kind() == SemanticTypeKind::Array)
+            return self(self, *type.Target());
+        return IsAssignable(type, SemanticType(SemanticTypeKind::None));
+    };
+    if (destination.Kind() == SemanticTypeKind::Tuple)
+        for (std::size_t i = 0; i + 1 < destination.Elements().size(); ++i) {
+            const SemanticType value = destination.Elements()[i];
+            if (!defaultable(defaultable, value))
+                Report(diagnostics::DiagnosticCode::InvalidReturnType,
+                       expression.Range(),
+                       "try cannot default the failure return field of type '" +
+                           value.Name() + "'");
+            if (value.IsImmovable()) RequireUnsafe(expression.Range());
+            WarnForNontrivialDefault(value, expression.Range());
+            RecordZeroDependency(value);
+            RecordCleanupEffects(value);
+        }
 }
 
 SemanticType SemanticAnalyzer::AnalyzeExpression(
@@ -3548,6 +4278,22 @@ SemanticType SemanticAnalyzer::AnalyzeExpression(
             type = AnalyzeAssignment(
                 static_cast<const core::AssignmentExpression&>(expression));
             break;
+        case core::AstNodeKind::TryExpression:
+            type =
+                AnalyzeTry(static_cast<const core::TryExpression&>(expression));
+            break;
+        case core::AstNodeKind::AwaitExpression:
+            type = AnalyzeAsyncOperation(
+                expression,
+                static_cast<const core::AwaitExpression&>(expression).Operand(),
+                false);
+            break;
+        case core::AstNodeKind::SpawnExpression:
+            type = AnalyzeAsyncOperation(
+                expression,
+                static_cast<const core::SpawnExpression&>(expression).Operand(),
+                true);
+            break;
         case core::AstNodeKind::CallExpression:
             type = AnalyzeCall(
                 static_cast<const core::CallExpression&>(expression));
@@ -3585,6 +4331,10 @@ SemanticType SemanticAnalyzer::AnalyzeExpression(
             break;
     }
     _model._types.insert_or_assign(&expression, type);
+    if (!expected.IsError() &&
+        CanImplicitlyConvertInterfaceReference(type, expected))
+        _model._implicitInterfaceConversions.insert_or_assign(&expression,
+                                                              expected);
     if (!_directConstructions.contains(&expression) && type.OwnsStorage() &&
         (expression.Kind() == core::AstNodeKind::CallExpression ||
          expression.Kind() == core::AstNodeKind::MemberCallExpression ||
@@ -3593,17 +4343,147 @@ SemanticType SemanticAnalyzer::AnalyzeExpression(
     return type;
 }
 
+void SemanticAnalyzer::ValidateAsyncCall(const core::Expression& expression,
+                                         const CallableSignature& signature,
+                                         const FunctionSymbol* function) {
+    if (!signature.isAsync) return;
+    if (!_currentFunction || !_currentFunction->IsAsync())
+        Report(diagnostics::DiagnosticCode::InvalidAsync, expression.Range(),
+               "async calls require an async function; only async main may "
+               "enter from synchronous code");
+    if (_asyncOperand != &expression)
+        Report(diagnostics::DiagnosticCode::UnawaitedAsyncCall,
+               expression.Range(),
+               "async call must be immediately awaited with .await or "
+               "explicitly spawned");
+    if (!function || function->InterfaceOwner())
+        Report(diagnostics::DiagnosticCode::InvalidAsync, expression.Range(),
+               "indirect async calls and async interface dispatch are not "
+               "supported yet");
+}
+
+SemanticType SemanticAnalyzer::AnalyzeImmediateAsync(
+    const core::Expression& expression, SemanticType expected,
+    AsyncResultUse use) {
+    const core::Expression* root = &expression;
+    while (root->Kind() == core::AstNodeKind::ParenthesizedExpression)
+        root =
+            &static_cast<const core::ParenthesizedExpression&>(*root).Inner();
+    const auto* previous = _checkedAsyncExpression;
+    const auto previousUse = _asyncResultUse;
+    _checkedAsyncExpression = root;
+    _asyncResultUse = use;
+    const auto type = AnalyzeExpression(expression, expected);
+    _checkedAsyncExpression = previous;
+    _asyncResultUse = previousUse;
+    return type;
+}
+
+SemanticType SemanticAnalyzer::AnalyzeAsyncOperation(
+    const core::Expression& expression, const core::Expression& operand,
+    bool spawn) {
+    if (!_currentFunction || !_currentFunction->IsAsync())
+        Report(diagnostics::DiagnosticCode::InvalidAsync, expression.Range(),
+               "await and shoot require an async function; unsafe does not "
+               "permit suspension");
+    const core::Expression* inner = &operand;
+    while (inner->Kind() == core::AstNodeKind::ParenthesizedExpression)
+        inner =
+            &static_cast<const core::ParenthesizedExpression*>(inner)->Inner();
+    const core::Expression* previous = _asyncOperand;
+    _asyncOperand = inner;
+    const bool immediate = _checkedAsyncExpression == &expression;
+    const bool forwards =
+        !spawn &&
+        static_cast<const core::AwaitExpression&>(expression).ForwardsFailure();
+    if (forwards && _peekDepth)
+        Report(diagnostics::DiagnosticCode::InvalidStructure,
+               expression.Range(),
+               ".await? cannot propagate from inside a try peek block");
+    if (!immediate || (spawn && _asyncResultUse != AsyncResultUse::Destructure))
+        Report(
+            diagnostics::DiagnosticCode::InvalidAsync, expression.Range(),
+            "async operations require immediate checked bindings; .await? "
+            "must be a whole initializer, destructuring value, return value, "
+            "or expression statement (nested suspension is not supported yet)");
+    const SemanticType value = AnalyzeExpression(operand);
+    _asyncOperand = previous;
+    bool asyncCall = false;
+    if (inner->Kind() == core::AstNodeKind::CallExpression) {
+        const auto& call = static_cast<const core::CallExpression&>(*inner);
+        const SemanticType callee = _model.TypeOf(call.Callee());
+        asyncCall = callee.Kind() == SemanticTypeKind::Function &&
+                    callee.Signature().isAsync;
+    } else if (inner->Kind() == core::AstNodeKind::MemberCallExpression) {
+        const auto& call =
+            static_cast<const core::MemberCallExpression&>(*inner);
+        const FunctionSymbol* target = _model.MethodFor(call);
+        asyncCall = target && target->IsAsync();
+    }
+    // Generated direct awaits and child creation both reserve every fallible
+    // frame/scheduler resource before evaluating receivers or arguments.
+    // Preparation effects and nested ownership transfers therefore happen
+    // exactly once only on the successful reservation path.
+    if (spawn) {
+        if (!asyncCall) {
+            Report(diagnostics::DiagnosticCode::InvalidSpawn, operand.Range(),
+                   "shoot and >>- require a direct async call; destructure and "
+                   "check creation before awaiting");
+            return SemanticType::Error();
+        }
+        const SemanticType taskType(SemanticTypeKind::Task, value);
+        const auto& syntax =
+            static_cast<const core::SpawnExpression&>(expression);
+        if (!_model._asyncTasks.contains(&syntax)) {
+            auto task = std::make_unique<VariableSymbol>(
+                SymbolKind::LocalVariable,
+                "$async.task." + std::to_string(_model._asyncTasks.size()),
+                taskType, expression.Range(), false);
+            _model._asyncTasks.emplace(&syntax, task.get());
+            _model._symbols.push_back(std::move(task));
+        }
+        return SemanticType(SemanticTypeKind::CheckedAsyncResult, taskType);
+    }
+    if (value.Kind() == SemanticTypeKind::Task || asyncCall) {
+        const SemanticType completed = asyncCall ? value : *value.Target();
+        const bool isVoid = completed.Kind() == SemanticTypeKind::Void;
+        if (forwards || isVoid) {
+            if (isVoid &&
+                (forwards ? _asyncResultUse != AsyncResultUse::Discard
+                          : _asyncResultUse != AsyncResultUse::Binding)) {
+                Report(diagnostics::DiagnosticCode::InvalidAsync,
+                       expression.Range(),
+                       "void await requires err := operation.await or the "
+                       "standalone statement operation.await?;");
+                return SemanticType::Error();
+            }
+            if (immediate)
+                _model._awaitResults.insert_or_assign(
+                    &static_cast<const core::AwaitExpression&>(expression),
+                    AwaitResult{completed, nullptr, forwards});
+            return forwards ? completed
+                            : SemanticType(SemanticTypeKind::ErrorValue);
+        }
+        if (_asyncResultUse != AsyncResultUse::Destructure)
+            Report(diagnostics::DiagnosticCode::InvalidAsync,
+                   expression.Range(),
+                   "non-void await requires value, error := operation.await "
+                   "or .await? to forward execution failure");
+        return SemanticType(SemanticTypeKind::CheckedAsyncResult, completed);
+    }
+    if (!value.IsError())
+        Report(diagnostics::DiagnosticCode::InvalidAwait, operand.Range(),
+               ".await requires an async call or a scoped task handle");
+    return SemanticType::Error();
+}
+
 SemanticType SemanticAnalyzer::AnalyzeIsOf(
     const core::IsOfExpression& expression) {
     SemanticType value = AnalyzeExpression(expression.Value());
     bool result = false;
     for (const auto& candidateSyntax : expression.Candidates()) {
         SemanticType candidate = ResolveType(*candidateSyntax);
-        if (expression.IsTypeSetQuery()) {
-            value = value.WithoutConst();
-            candidate = candidate.WithoutConst();
-        }
-        if (value == candidate) {
+        if (MatchesTypeQuery(value, candidate, expression.IsTypeSetQuery())) {
             result = true;
             break;
         }
@@ -3696,6 +4576,10 @@ std::unique_ptr<core::TypeNode> SemanticAnalyzer::TypeSyntax(
             result = std::make_unique<core::TypeNode>(
                 range, visibleName(SymbolKind::StructureType), type.IsConst());
             break;
+        case SemanticTypeKind::Interface:
+            result = std::make_unique<core::TypeNode>(
+                range, visibleName(SymbolKind::InterfaceType), type.IsConst());
+            break;
         case SemanticTypeKind::Function:
             result = std::make_unique<core::TypeNode>(
                 range, visibleName(SymbolKind::CallableType), type.IsConst());
@@ -3744,6 +4628,13 @@ std::unique_ptr<core::TypeNode> SemanticAnalyzer::TypeSyntax(
         case SemanticTypeKind::Null:
         case SemanticTypeKind::None:
         case SemanticTypeKind::Error:
+            result = primitive(PrimitiveType::Void);
+            break;
+        case SemanticTypeKind::Task:
+        case SemanticTypeKind::CheckedAsyncResult:
+            Report(diagnostics::DiagnosticCode::InvalidAsync, range,
+                   "scoped tasks and checked async results cannot be named in "
+                   "generated declarations yet");
             result = primitive(PrimitiveType::Void);
             break;
     }
@@ -4076,16 +4967,20 @@ void SemanticAnalyzer::ValidateArrayType(SemanticType type,
 
 SemanticType SemanticAnalyzer::AnalyzeArray(
     const core::ArrayExpression& expression, SemanticType expected) {
+    const std::uint64_t length =
+        ResolveArrayLength(expression.Length(), expression.LengthName(),
+                           expression.LengthRange())
+            .value_or(0);
     SemanticType element = expected.Kind() == SemanticTypeKind::Array
                                ? *expected.Target()
                                : SemanticType::Error();
     if (expected.Kind() == SemanticTypeKind::Array &&
-        expression.Length() != expected.Length())
+        length != expected.Length())
         Report(diagnostics::DiagnosticCode::ArrayInitializerCount,
                expression.Range(),
                "expected " + std::to_string(expected.Length()) +
                    " array elements, found " +
-                   std::to_string(expression.Length()));
+                   std::to_string(length));
     for (const std::unique_ptr<core::Expression>& item :
          expression.Elements()) {
         const SemanticType actual = AnalyzeExpression(*item, element);
@@ -4101,7 +4996,7 @@ SemanticType SemanticAnalyzer::AnalyzeArray(
         return SemanticType::Error();
     }
     const SemanticType result(SemanticTypeKind::Array, element, false,
-                              expression.Length());
+                              length);
     ValidateArrayType(result, expression.Range());
     return result;
 }
@@ -4306,7 +5201,9 @@ void SemanticAnalyzer::ClassifyTrivialZeros(const core::CompilationUnit& unit) {
                type.Kind() == SemanticTypeKind::String ||
                type.Kind() == SemanticTypeKind::Pointer ||
                type.Kind() == SemanticTypeKind::OwnedBuffer ||
-               type.Kind() == SemanticTypeKind::OwnedSlice;
+               type.Kind() == SemanticTypeKind::OwnedSlice ||
+               (type.Kind() == SemanticTypeKind::Function &&
+                type.Signature().isOnce);
     };
 
     trivialValue = [&](const core::Expression& expression,
@@ -4525,6 +5422,16 @@ SemanticType SemanticAnalyzer::AnalyzeCast(
                    std::string(target.Name()) + "'");
         return SemanticType::Error();
     }
+    if (target.Kind() == SemanticTypeKind::Reference &&
+        target.Target()->Kind() == SemanticTypeKind::Interface &&
+        (source.Kind() == SemanticTypeKind::Structure ||
+         source.Kind() == SemanticTypeKind::Enum) &&
+        !IsSafePlace(expression.Value())) {
+        Report(diagnostics::DiagnosticCode::InvalidCast, expression.Range(),
+               "casting concrete storage to an interface reference requires "
+               "an addressable value");
+        return SemanticType::Error();
+    }
     if (_currentFunction && target.Kind() == SemanticTypeKind::String &&
         source.Kind() != SemanticTypeKind::String)
         _forbiddenZeroEffects.insert(_currentFunction);
@@ -4558,7 +5465,8 @@ SemanticType SemanticAnalyzer::AnalyzeName(
     if (symbol->Kind() == SymbolKind::ErrorType ||
         symbol->Kind() == SymbolKind::StructureType ||
         symbol->Kind() == SymbolKind::EnumType ||
-        symbol->Kind() == SymbolKind::CallableType) {
+        symbol->Kind() == SymbolKind::CallableType ||
+        symbol->Kind() == SymbolKind::TypeBinding) {
         Report(diagnostics::DiagnosticCode::InvalidOperand, expression.Range(),
                "type '" + expression.Name() + "' is not a value");
         return SemanticType::Error();
@@ -4673,7 +5581,9 @@ SemanticType SemanticAnalyzer::AnalyzeMemberAccess(
         for (const auto& field : receiver.Structure()->fields)
             if (field.name == expression.Member()) {
                 if (field.syntax->IsPrivate() &&
-                    CurrentOwner() != receiver.Structure())
+                    CurrentOwner() != receiver.Structure() &&
+                    !HasPairedTestAccess(
+                        receiver.Structure()->syntax->moduleId))
                     Report(diagnostics::DiagnosticCode::PrivateAccess,
                            expression.MemberRange(),
                            "field '" + field.name + "' is private");
@@ -4969,14 +5879,15 @@ SemanticType SemanticAnalyzer::AnalyzeUnary(
               (_allowStringReference &&
                target.Kind() == SemanticTypeKind::String) ||
               target.Kind() == SemanticTypeKind::Pointer ||
+              target.Kind() == SemanticTypeKind::OwnedSlice ||
               target.Kind() == SemanticTypeKind::Array ||
               (target.Kind() == SemanticTypeKind::Tuple &&
                !target.OwnsStorage())) ||
             !IsSafePlace(expression.Operand())) {
             Report(diagnostics::DiagnosticCode::InvalidReference,
                    expression.Range(),
-                   "safe borrowing requires scalar, array, or raw-pointer "
-                   "storage owned by a variable or reference");
+                   "safe borrowing requires scalar, array, owning-slice, or "
+                   "raw-pointer storage owned by a variable or reference");
             return SemanticType::Error();
         }
         if (expected.Kind() == SemanticTypeKind::Reference &&
@@ -5064,12 +5975,28 @@ SemanticType SemanticAnalyzer::AnalyzeBinary(
     const bool rightEnum = right.Kind() == SemanticTypeKind::Enum;
     const bool leftOwner = left.Kind() == SemanticTypeKind::OwnedBuffer;
     const bool rightOwner = right.Kind() == SemanticTypeKind::OwnedBuffer;
+    const bool leftFunction = left.Kind() == SemanticTypeKind::Function;
+    const bool rightFunction = right.Kind() == SemanticTypeKind::Function;
     const bool equality =
         operation == TokenType::Equal || operation == TokenType::NotEqual;
     if (equality &&
         ((leftOwner && (right.Kind() == SemanticTypeKind::Null || rightNone)) ||
          (rightOwner && (left.Kind() == SemanticTypeKind::Null || leftNone))))
         return SemanticType(SemanticTypeKind::Bool);
+    if (valueEquality &&
+        ((leftFunction && rightNone && IsAssignable(left, right)) ||
+         (leftNone && rightFunction && IsAssignable(right, left))))
+        return SemanticType(SemanticTypeKind::Bool);
+    if (strictEquality &&
+        ((leftFunction && rightNone) || (leftNone && rightFunction)))
+        return SemanticType(SemanticTypeKind::Bool);
+    if (leftFunction || rightFunction) {
+        Report(diagnostics::DiagnosticCode::InvalidOperand, expression.Range(),
+               "callable values do not support equality with each other; "
+               "only 'once func' values support value comparison with "
+               "'none'");
+        return SemanticType::Error();
+    }
     if (strictEquality && ((leftEnum && rightNone) || (leftNone && rightEnum)))
         return SemanticType(SemanticTypeKind::Bool);
     if (((valueEquality || strictEquality) && leftEnum && rightEnum &&
@@ -5665,61 +6592,6 @@ SemanticType SemanticAnalyzer::AnalyzeHashCall(
     return result;
 }
 
-SemanticType SemanticAnalyzer::AnalyzeJsonSliceAppendCall(
-    const core::CallExpression& expression) {
-    SemanticType element = SemanticType::Error();
-    if (!expression.TypeArgument()) {
-        Report(diagnostics::DiagnosticCode::InvalidAllocation,
-               expression.Range(),
-               "JSON slice append requires an element type argument");
-    } else {
-        element = ResolveType(*expression.TypeArgument());
-        if (!element.IsError() &&
-            (!StorageSize(element) || element.IsImmovable()))
-            Report(diagnostics::DiagnosticCode::InvalidAllocation,
-                   expression.TypeArgument()->Range(),
-                   "JSON slice append requires a sized movable element type");
-    }
-
-    if (expression.Arguments().size() != 2)
-        Report(diagnostics::DiagnosticCode::WrongArgumentCount,
-               expression.Range(),
-               "JSON slice append requires an owning slice and one element");
-
-    const SemanticType slice(SemanticTypeKind::OwnedSlice, element);
-    const std::array expected{slice, element};
-    for (std::size_t index = 0; index < expression.Arguments().size();
-         ++index) {
-        const SemanticType target =
-            index < expected.size() ? expected[index] : SemanticType::Error();
-        const SemanticType actual =
-            AnalyzeExpression(*expression.Arguments()[index], target);
-        if (!target.IsError() && !IsAssignable(target, actual))
-            Report(diagnostics::DiagnosticCode::IncompatibleArgument,
-                   expression.Arguments()[index]->Range(),
-                   TypeMismatch(target, actual));
-        if (!target.IsError())
-            CheckTransfer(*expression.Arguments()[index], target, true);
-    }
-
-    const SemanticType result(std::vector<SemanticType>{
-        slice, SemanticType(SemanticTypeKind::ErrorValue)});
-    const auto& callee =
-        static_cast<const core::NameExpression&>(expression.Callee());
-    auto signature = std::make_shared<CallableSignature>();
-    signature->result = result;
-    signature->parameters = {slice, element};
-    signature->parameterContracts = {core::OwnershipContract::Own,
-                                     core::OwnershipContract::Own};
-    auto specialized = std::make_unique<FunctionSymbol>(
-        callee.Name(), std::move(signature), callee.Range(),
-        BuiltInFunction::JsonSliceAppend);
-    _model._bindings[&callee] = specialized.get();
-    _model._types.insert_or_assign(&callee, specialized->Type());
-    _model._symbols.push_back(std::move(specialized));
-    return result;
-}
-
 void SemanticAnalyzer::ValidateCrashableCall(bool markedCrashable,
                                              const CallableSignature& signature,
                                              const FunctionSymbol* function,
@@ -5782,6 +6654,7 @@ void SemanticAnalyzer::WarnForCrashlessFunctions() {
         const auto* function = static_cast<const FunctionSymbol*>(symbol.get());
         if (!function->IsCrashable() || function->Declaration() == nullptr ||
             !function->Declaration()->IsCrashable() ||
+            function->InterfaceOwner() != nullptr ||
             canCrash.contains(function))
             continue;
         _diagnostics.Report(
@@ -5812,10 +6685,25 @@ const FunctionSymbol* SemanticAnalyzer::ResolveOverload(
     const std::vector<std::unique_ptr<core::Expression>>& arguments,
     source::SourceRange range, bool isStatic, SemanticType receiver) {
     std::vector<SemanticType> actualTypes;
+    std::vector<const core::Expression*> argumentExpressions;
     actualTypes.reserve(arguments.size());
-    for (const auto& argument : arguments)
+    argumentExpressions.reserve(arguments.size());
+    for (const auto& argument : arguments) {
         actualTypes.push_back(AnalyzeExpression(*argument));
+        argumentExpressions.push_back(argument.get());
+    }
 
+    return ResolveOverloadFromTypes(displayName, candidates,
+                                    argumentExpressions, actualTypes, range,
+                                    isStatic, receiver);
+}
+
+const FunctionSymbol* SemanticAnalyzer::ResolveOverloadFromTypes(
+    std::string_view displayName,
+    const std::vector<const FunctionSymbol*>& candidates,
+    const std::vector<const core::Expression*>& arguments,
+    const std::vector<SemanticType>& actualTypes, source::SourceRange range,
+    bool isStatic, SemanticType receiver) {
     const auto isNumericLiteral = [](const core::Expression& expression) {
         const core::Expression* value = &expression;
         while (value->Kind() == core::AstNodeKind::ParenthesizedExpression)
@@ -5853,6 +6741,8 @@ const FunctionSymbol* SemanticAnalyzer::ResolveOverload(
         const auto& parameters = candidate->ParameterTypes();
         const std::size_t maximum = parameters.size() - offset;
         std::size_t minimum = maximum;
+        const bool variadic = candidate->Declaration() != nullptr &&
+                              candidate->Declaration()->HasVariadicPack();
         if (const auto* declaration = candidate->Declaration()) {
             for (std::size_t index = offset;
                  index < declaration->Parameters().size(); ++index) {
@@ -5862,16 +6752,36 @@ const FunctionSymbol* SemanticAnalyzer::ResolveOverload(
                 }
             }
         }
-        if (arguments.size() < minimum || arguments.size() > maximum) continue;
+        if (arguments.size() < minimum ||
+            (!variadic && arguments.size() > maximum))
+            continue;
 
-        std::size_t score = 0;
+        // Prefer an equally good fixed overload to a variadic family.
+        std::size_t score = variadic ? 1 : 0;
         bool viable = true;
+        if (candidate->HasReceiver()) {
+            const SemanticType expected = parameters.front();
+            const SemanticType expectedTarget =
+                expected.Target() ? *expected.Target() : expected;
+            const SemanticType actualTarget =
+                receiver.Target() ? *receiver.Target() : receiver;
+            if (actualTarget.IsConst() && !expectedTarget.IsConst())
+                viable = false;
+            else if (!actualTarget.IsConst() && expectedTarget.IsConst())
+                ++score;
+        }
+        if (!viable) continue;
         for (std::size_t index = 0; index < actualTypes.size(); ++index) {
+            if (index + offset >= parameters.size()) continue;
             const SemanticType expected = parameters[index + offset];
             const SemanticType actual = actualTypes[index];
             if (actual == expected ||
                 actual.WithoutConst() == expected.WithoutConst())
                 continue;
+            if (CanImplicitlyConvertInterfaceReference(actual, expected)) {
+                score += 2;
+                continue;
+            }
             if (IsAssignable(expected, actual) ||
                 CanReborrow(expected, actual)) {
                 ++score;
@@ -6060,8 +6970,6 @@ SemanticType SemanticAnalyzer::AnalyzeCall(
         return AnalyzeAllocationCall(expression, function->BuiltIn());
     if (function && function->BuiltIn() == BuiltInFunction::Hash)
         return AnalyzeHashCall(expression);
-    if (function && function->BuiltIn() == BuiltInFunction::JsonSliceAppend)
-        return AnalyzeJsonSliceAppendCall(expression);
     if (function &&
         (function->BuiltIn() == BuiltInFunction::StorageInitialize ||
          function->BuiltIn() == BuiltInFunction::StorageRelocate ||
@@ -6169,6 +7077,7 @@ SemanticType SemanticAnalyzer::AnalyzeCall(
                expression.Callee().Range(), "expression is not callable");
         return SemanticType::Error();
     }
+    ValidateAsyncCall(expression, *signature, function);
     ValidateCrashableCall(expression.IsCrashable(), *signature, function,
                           expression.Range());
     if (signature->isUnsafe || (signature->result.IsImmovable() && !_inZero))
@@ -6363,7 +7272,7 @@ bool IsOverflowingArithmeticMember(const std::string& member) {
 SemanticType SemanticAnalyzer::AnalyzeMemberCall(
     const core::MemberCallExpression& expression) {
     if (expression.Access() == TokenType::Scope)
-        return AnalyzeStructureCall(expression, SemanticType::Error());
+        return AnalyzeMethodCall(expression, SemanticType::Error());
     const SemanticType receiver = AnalyzeExpression(expression.Receiver());
     if (expression.Member() == "$range_index") {
         if (expression.Arguments().size() != 1) {
@@ -6389,12 +7298,17 @@ SemanticType SemanticAnalyzer::AnalyzeMemberCall(
     }
     if (receiver.Kind() == SemanticTypeKind::Structure ||
         receiver.Kind() == SemanticTypeKind::Enum ||
+        receiver.Kind() == SemanticTypeKind::Interface ||
         ((receiver.Kind() == SemanticTypeKind::Pointer ||
           receiver.Kind() == SemanticTypeKind::Reference) &&
          (receiver.Target()->Kind() == SemanticTypeKind::Structure ||
-          receiver.Target()->Kind() == SemanticTypeKind::Enum)))
-        return AnalyzeStructureCall(expression, receiver);
-    if (expression.Access() != TokenType::Dot)
+          receiver.Target()->Kind() == SemanticTypeKind::Enum ||
+          receiver.Target()->Kind() == SemanticTypeKind::Interface)))
+        return AnalyzeMethodCall(expression, receiver);
+    const bool owningSliceReference =
+        receiver.Kind() == SemanticTypeKind::Reference &&
+        receiver.Target()->Kind() == SemanticTypeKind::OwnedSlice;
+    if (expression.Access() != TokenType::Dot && !owningSliceReference)
         Report(diagnostics::DiagnosticCode::InvalidMember, expression.Range(),
                "this member requires '.'");
     if (receiver.IsInteger() &&
@@ -6421,6 +7335,97 @@ SemanticType SemanticAnalyzer::AnalyzeMemberCall(
         }
         return SemanticType(std::vector<SemanticType>{
             valueType, SemanticType(SemanticTypeKind::Bool)});
+    }
+    if ((receiver.Kind() == SemanticTypeKind::OwnedSlice ||
+         owningSliceReference) &&
+        (expression.Member() == "append" || expression.Member() == "clear" ||
+         expression.Member() == "capacity")) {
+        const TokenType requiredAccess =
+            owningSliceReference ? TokenType::Arrow : TokenType::Dot;
+        if (expression.Access() != requiredAccess)
+            Report(diagnostics::DiagnosticCode::InvalidMember,
+                   expression.Range(),
+                   owningSliceReference
+                       ? "borrowed owning slice members require '->'"
+                       : "owning slice members require '.'");
+        const SemanticType owningSlice =
+            owningSliceReference ? *receiver.Target() : receiver;
+        const bool mutates = expression.Member() != "capacity";
+        if (mutates) {
+            if (owningSliceReference) {
+                if (owningSlice.IsConst())
+                    Report(diagnostics::DiagnosticCode::InvalidReference,
+                           expression.Receiver().Range(),
+                           "cannot mutate through a read-only owning slice "
+                           "reference");
+            } else {
+                const SemanticType place = PlaceType(expression.Receiver());
+                if (!IsSafePlace(expression.Receiver()) || place.IsError())
+                    Report(diagnostics::DiagnosticCode::InvalidReference,
+                           expression.Receiver().Range(),
+                           "mutating an owning slice requires a writable "
+                           "owner place");
+                else if (place.IsConst())
+                    Report(diagnostics::DiagnosticCode::InvalidReference,
+                           expression.Receiver().Range(),
+                           "cannot mutate a fixed owning slice");
+            }
+        }
+        if (expression.Member() == "capacity") {
+            if (!expression.Arguments().empty())
+                Report(diagnostics::DiagnosticCode::WrongArgumentCount,
+                       expression.Range(),
+                       "owning slice capacity expects no arguments");
+            for (const auto& argument : expression.Arguments())
+                AnalyzeExpression(*argument);
+            return SemanticType(SemanticTypeKind::USize);
+        }
+        if (expression.Member() == "clear") {
+            if (!expression.Arguments().empty())
+                Report(diagnostics::DiagnosticCode::WrongArgumentCount,
+                       expression.Range(),
+                       "owning slice clear expects no arguments");
+            for (const auto& argument : expression.Arguments())
+                AnalyzeExpression(*argument);
+            return SemanticType(SemanticTypeKind::Void);
+        }
+
+        const SemanticType element = owningSlice.Target()->WithoutConst();
+        if (owningSlice.Target()->IsConst())
+            Report(diagnostics::DiagnosticCode::InvalidReference,
+                   expression.Receiver().Range(),
+                   "cannot append through an owning slice of const elements");
+        if (expression.Arguments().size() != 1) {
+            Report(diagnostics::DiagnosticCode::WrongArgumentCount,
+                   expression.Range(),
+                   "owning slice append expects one argument");
+            for (const auto& argument : expression.Arguments())
+                AnalyzeExpression(*argument);
+            return SemanticType(SemanticTypeKind::ErrorValue);
+        }
+        const core::Expression& argument = *expression.Arguments().front();
+        const SemanticType actual = AnalyzeExpression(argument, element);
+        if (!actual.IsError() && !IsAssignable(element, actual))
+            Report(diagnostics::DiagnosticCode::IncompatibleArgument,
+                   argument.Range(), TypeMismatch(element, actual));
+        if (element.OwnsStorage() || element.ContainsOwnedBuffer()) {
+            const core::Expression* source = &argument;
+            while (source->Kind() == core::AstNodeKind::ParenthesizedExpression)
+                source =
+                    &static_cast<const core::ParenthesizedExpression&>(*source)
+                         .Inner();
+            const SemanticType place = PlaceType(argument);
+            if (source->Kind() != core::AstNodeKind::NameExpression ||
+                !IsSafePlace(argument) || place.IsError() || place.IsConst()) {
+                Report(diagnostics::DiagnosticCode::NonCopyableValue,
+                       argument.Range(),
+                       "append requires an owning element to be a mutable "
+                       "whole-variable place so failure can preserve it");
+            } else {
+                _model._conditionalAppendTransfers.insert(&expression);
+            }
+        }
+        return SemanticType(SemanticTypeKind::ErrorValue);
     }
     std::vector<SemanticType> arguments;
     arguments.reserve(expression.Arguments().size());
@@ -6644,6 +7649,10 @@ const EnumType* SemanticAnalyzer::CurrentEnumOwner() const {
     return _currentFunction ? _currentFunction->EnumOwner() : nullptr;
 }
 
+const InterfaceType* SemanticAnalyzer::CurrentInterfaceOwner() const {
+    return _currentFunction ? _currentFunction->InterfaceOwner() : nullptr;
+}
+
 void SemanticAnalyzer::RegisterStructures(const core::CompilationUnit& unit) {
     for (const auto& declaration : unit.Declarations()) {
         if (declaration->Kind() != core::AstNodeKind::StructureDeclaration)
@@ -6663,6 +7672,498 @@ void SemanticAnalyzer::RegisterStructures(const core::CompilationUnit& unit) {
                   syntax);
         _model._structures.push_back(std::move(structure));
     }
+}
+
+void SemanticAnalyzer::ResolveNominalRelations() {
+    const auto resolve = [&](const std::vector<core::NominalParent>& syntax,
+                             std::vector<InterfaceReference>& result,
+                             std::string_view relation,
+                             const InterfaceType* owner = nullptr) {
+        std::unordered_set<const InterfaceType*> seen;
+        for (const auto& parent : syntax) {
+            if (ReportAmbiguousImport(parent.name, parent.range)) continue;
+            const Symbol* symbol = _currentScope->Lookup(parent.name);
+            if (!symbol) {
+                if (!ReportInaccessibleImport(parent.name, parent.range))
+                    Report(diagnostics::DiagnosticCode::UnknownType,
+                           parent.range,
+                           "unknown interface '" + parent.name + "'");
+                continue;
+            }
+            if (symbol->Kind() != SymbolKind::InterfaceType) {
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       parent.range,
+                       "'" + parent.name + "' is not an interface");
+                continue;
+            }
+            const InterfaceType* interfaceType = symbol->Type().Interface();
+            if (interfaceType == owner) {
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       parent.range,
+                       "interface '" + owner->displayName +
+                           "' cannot inherit from itself");
+                continue;
+            }
+            if (!seen.insert(interfaceType).second) {
+                Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
+                       parent.range,
+                       "duplicate interface " + std::string(relation) + " '" +
+                           parent.name + "'");
+                continue;
+            }
+            result.push_back({interfaceType, parent.range});
+        }
+    };
+
+    for (const auto& interfaceType : _model._interfaces) {
+        SetSource(interfaceType->syntax->sourceId);
+        resolve(interfaceType->syntax->Parents(), interfaceType->parents,
+                "parent", interfaceType.get());
+    }
+    for (const auto& structure : _model._structures) {
+        SetSource(structure->syntax->sourceId);
+        resolve(structure->syntax->Conformances(), structure->conformances,
+                "conformance");
+    }
+    for (const auto& enumeration : _model._enums) {
+        SetSource(enumeration->syntax->sourceId);
+        resolve(enumeration->syntax->Conformances(), enumeration->conformances,
+                "conformance");
+    }
+
+    enum class VisitState { Unvisited, Visiting, Visited };
+    std::unordered_map<const InterfaceType*, VisitState> states;
+    std::vector<const InterfaceType*> stack;
+    std::unordered_set<const InterfaceType*> cyclic;
+    std::function<void(const InterfaceType&)> visit =
+        [&](const InterfaceType& interfaceType) {
+            states[&interfaceType] = VisitState::Visiting;
+            stack.push_back(&interfaceType);
+            for (const auto& parent : interfaceType.parents) {
+                const VisitState state = states[parent.type];
+                if (state == VisitState::Visiting) {
+                    Report(diagnostics::DiagnosticCode::InvalidInterface,
+                           parent.range,
+                           "interface inheritance cycle involving '" +
+                               parent.type->displayName + "'");
+                    const auto first =
+                        std::find(stack.begin(), stack.end(), parent.type);
+                    cyclic.insert(first, stack.end());
+                    continue;
+                }
+                if (state == VisitState::Unvisited) visit(*parent.type);
+            }
+            stack.pop_back();
+            states[&interfaceType] = VisitState::Visited;
+        };
+    for (const auto& interfaceType : _model._interfaces)
+        if (states[interfaceType.get()] == VisitState::Unvisited)
+            visit(*interfaceType);
+
+    const auto closure = [](const InterfaceType& root) {
+        std::vector<const InterfaceType*> result;
+        std::unordered_set<const InterfaceType*> seen;
+        std::unordered_set<const InterfaceType*> active{&root};
+        const auto append = [&](const auto& self,
+                                const InterfaceType& current) -> void {
+            for (const auto& parent : current.parents) {
+                if (active.contains(parent.type)) continue;
+                if (seen.insert(parent.type).second)
+                    result.push_back(parent.type);
+                active.insert(parent.type);
+                self(self, *parent.type);
+                active.erase(parent.type);
+            }
+        };
+        append(append, root);
+        return result;
+    };
+    for (const auto& interfaceType : _model._interfaces)
+        interfaceType->ancestors = closure(*interfaceType);
+
+    const auto extends = [](const InterfaceType& type,
+                            const InterfaceType& candidate) {
+        return std::find(type.ancestors.begin(), type.ancestors.end(),
+                         &candidate) != type.ancestors.end();
+    };
+    const auto validateComposition =
+        [&](const std::vector<InterfaceReference>& direct,
+            std::string_view declarationKind) {
+            for (std::size_t rightIndex = 1; rightIndex < direct.size();
+                 ++rightIndex) {
+                const auto& right = direct[rightIndex];
+                for (std::size_t leftIndex = 0; leftIndex < rightIndex;
+                     ++leftIndex) {
+                    const auto& left = direct[leftIndex];
+                    if (cyclic.contains(left.type) ||
+                        cyclic.contains(right.type))
+                        continue;
+                    if (extends(*left.type, *right.type) ||
+                        extends(*right.type, *left.type)) {
+                        const auto* derived = extends(*left.type, *right.type)
+                                                  ? left.type
+                                                  : right.type;
+                        const auto* base =
+                            derived == left.type ? right.type : left.type;
+                        Report(diagnostics::DiagnosticCode::InvalidInterface,
+                               right.range,
+                               "interface '" + derived->displayName +
+                                   "' already extends '" + base->displayName +
+                                   "' in " + std::string(declarationKind) +
+                                   " composition");
+                        continue;
+                    }
+                    const InterfaceType* shared = nullptr;
+                    for (const InterfaceType* ancestor : left.type->ancestors)
+                        if (ancestor == right.type ||
+                            std::find(right.type->ancestors.begin(),
+                                      right.type->ancestors.end(), ancestor) !=
+                                right.type->ancestors.end()) {
+                            shared = ancestor;
+                            break;
+                        }
+                    if (shared)
+                        Report(diagnostics::DiagnosticCode::InvalidInterface,
+                               right.range,
+                               "interface composition has a diamond through '" +
+                                   shared->displayName + "'");
+                }
+            }
+        };
+
+    for (const auto& interfaceType : _model._interfaces)
+        validateComposition(interfaceType->parents, "interface");
+    for (const auto& structure : _model._structures)
+        validateComposition(structure->conformances, "structure");
+    for (const auto& enumeration : _model._enums)
+        validateComposition(enumeration->conformances, "enum");
+
+    for (const auto& structure : _model._structures)
+        structure->conformanceClosure =
+            InterfaceConformanceClosure(structure->conformances);
+    for (const auto& enumeration : _model._enums)
+        enumeration->conformanceClosure =
+            InterfaceConformanceClosure(enumeration->conformances);
+}
+
+void SemanticAnalyzer::ResolveInterfaceMethods() {
+    const auto resolveContract = [&](const InterfaceType& owner,
+                                     const core::InterfaceMethod& method) {
+        const core::FunctionDeclaration& function = method.Signature();
+        // Interface signatures are nested AST nodes, so module loading stamps
+        // their owning declaration rather than the embedded function. Resolve
+        // names in the interface declaration's source/module scope.
+        SetSource(owner.syntax->sourceId);
+
+        if (!function.genericParameters.empty())
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "interface methods cannot declare generic parameters");
+        if (function.Name() == "init" || function.Name() == "zero" ||
+            function.Name() == "tear")
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "interface methods cannot use lifecycle names");
+        if (function.HasModifier(core::FunctionModifier::Private))
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(), "interface methods cannot be private");
+
+        std::vector<SemanticType> parameterTypes;
+        std::vector<core::OwnershipContract> parameterContracts;
+        bool receiver = false;
+        std::unordered_set<std::string> names;
+        for (std::size_t index = 0; index < function.Parameters().size();
+             ++index) {
+            const auto& parameter = function.Parameters()[index];
+            const SemanticType type = ResolveType(parameter->Type());
+            if (!names.insert(parameter->Name()).second)
+                Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
+                       parameter->NameRange(),
+                       "duplicate interface method parameter '" +
+                           parameter->Name() + "'");
+            if (parameter->DefaultValue() != nullptr)
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       parameter->DefaultValue()->Range(),
+                       "interface method parameters cannot have default "
+                       "arguments");
+            if (parameter->Name() == "self") {
+                const bool valid =
+                    index == 0 && type.Kind() == SemanticTypeKind::Reference &&
+                    type.Target()->Kind() == SemanticTypeKind::Interface &&
+                    type.Target()->Interface() == &owner;
+                if (!valid)
+                    Report(diagnostics::DiagnosticCode::InvalidInterface,
+                           parameter->Range(),
+                           "interface receiver must be the first parameter "
+                           "and spelled '&self' or '&const self'");
+                receiver = valid;
+            }
+            parameterTypes.push_back(type);
+            parameterContracts.push_back(parameter->Type().Contract());
+        }
+        if (!receiver)
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   function.NameRange(),
+                   "interface methods require an '&self' or '&const self' "
+                   "receiver");
+
+        const SemanticType returnType =
+            ResolveType(function.ReturnType(), true);
+        std::vector<std::size_t> borrowSources;
+        if (RequiresBorrowSource(returnType) && !function.HasBorrowSources())
+            Report(diagnostics::DiagnosticCode::InvalidBorrowContract,
+                   function.ReturnType().Range(),
+                   "reference and slice results require a '<- source>' "
+                   "borrow contract");
+        else if (!CanCarryBorrow(returnType) && function.HasBorrowSources())
+            Report(diagnostics::DiagnosticCode::InvalidBorrowContract,
+                   function.BorrowSourceRanges().empty()
+                       ? function.VariadicPackRange()
+                       : function.BorrowSourceRanges().front(),
+                   "a borrow contract requires a result that can carry a "
+                   "borrow");
+        else {
+            for (std::size_t source = 0;
+                 source < function.BorrowSources().size(); ++source) {
+                const auto found = std::find_if(
+                    function.Parameters().begin(), function.Parameters().end(),
+                    [&](const auto& parameter) {
+                        return parameter->Name() ==
+                               function.BorrowSources()[source];
+                    });
+                if (found == function.Parameters().end()) {
+                    Report(diagnostics::DiagnosticCode::InvalidBorrowContract,
+                           function.BorrowSourceRanges()[source],
+                           "borrow source '" +
+                               function.BorrowSources()[source] +
+                               "' is not a parameter");
+                    continue;
+                }
+                const std::size_t index = static_cast<std::size_t>(
+                    found - function.Parameters().begin());
+                if (!CanCarryBorrow(parameterTypes[index])) {
+                    Report(diagnostics::DiagnosticCode::InvalidBorrowContract,
+                           function.BorrowSourceRanges()[source],
+                           "borrow source '" +
+                               function.BorrowSources()[source] +
+                               "' cannot carry a borrow");
+                    continue;
+                }
+                borrowSources.push_back(index);
+            }
+        }
+
+        CallableSignature signature{
+            returnType,
+            std::move(parameterTypes),
+            std::move(parameterContracts),
+            ResultContracts(function.ReturnType()),
+            std::move(borrowSources),
+            function.IsUnsafe(),
+            function.HasModifier(core::FunctionModifier::Once),
+            function.IsCrashable(),
+            function.IsAsync()};
+        auto callableSignature =
+            std::make_shared<const CallableSignature>(signature);
+        MethodContract contract = NormalizeMethodContract(
+            function.Name(), std::move(signature), receiver,
+            function.HasVariadicPack(), function.BorrowsVariadicPack(),
+            function.HasModifier(core::FunctionModifier::Protected)
+                ? MethodVisibility::Protected
+                : MethodVisibility::Public,
+            method.Category());
+        contract.declaredBy = &owner;
+        contract.syntax = &method;
+        auto callable = std::make_unique<FunctionSymbol>(
+            owner.name +
+                "::" + EffectName(function.Name(), function.IsCrashable()),
+            std::move(callableSignature), function.NameRange(),
+            BuiltInFunction::None, nullptr, false, true, false, "", nullptr,
+            &function, function.BorrowsVariadicPack(), &owner,
+            function.HasModifier(core::FunctionModifier::Protected));
+        contract.callable = callable.get();
+        _model._declarations.emplace(&function, contract.callable);
+        _model._symbols.push_back(std::move(callable));
+        return contract;
+    };
+
+    std::unordered_set<const InterfaceType*> resolving;
+    std::unordered_set<const InterfaceType*> resolved;
+    const auto resolve = [&](const auto& self,
+                             InterfaceType& interfaceType) -> void {
+        if (resolved.contains(&interfaceType) ||
+            !resolving.insert(&interfaceType).second)
+            return;
+        for (const auto& parent : interfaceType.parents)
+            self(self, *const_cast<InterfaceType*>(parent.type));
+
+        for (const auto& parent : interfaceType.parents) {
+            for (const MethodContract* inherited : parent.type->methods) {
+                const auto collision = std::find_if(
+                    interfaceType.methods.begin(), interfaceType.methods.end(),
+                    [&](const MethodContract* candidate) {
+                        return candidate->key == inherited->key;
+                    });
+                if (collision != interfaceType.methods.end()) {
+                    Report(diagnostics::DiagnosticCode::InvalidInterface,
+                           parent.range,
+                           "interface composition has conflicting method '" +
+                               inherited->key.name + "' from '" +
+                               (*collision)->declaredBy->displayName +
+                               "' and '" + parent.type->displayName + "'");
+                    continue;
+                }
+                interfaceType.methods.push_back(inherited);
+            }
+        }
+
+        interfaceType.declaredMethods.reserve(
+            interfaceType.syntax->Methods().size());
+        for (const auto& syntax : interfaceType.syntax->Methods()) {
+            MethodContract contract = resolveContract(interfaceType, *syntax);
+            const auto inherited = std::find_if(
+                interfaceType.methods.begin(), interfaceType.methods.end(),
+                [&](const MethodContract* candidate) {
+                    return candidate->key == contract.key;
+                });
+            if (inherited != interfaceType.methods.end()) {
+                contract.inherited = *inherited;
+                if ((*inherited)->declaredBy == &interfaceType) {
+                    Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
+                           syntax->Signature().NameRange(),
+                           "duplicate interface method overload '" +
+                               contract.key.name + "'");
+                } else {
+                    if (!contract.SameContract(**inherited))
+                        Report(diagnostics::DiagnosticCode::InvalidInterface,
+                               syntax->Signature().NameRange(),
+                               "method '" + contract.key.name +
+                                   "' changes the inherited contract from '" +
+                                   (*inherited)->declaredBy->displayName + "'");
+                    if ((*inherited)->category == core::MethodCategory::Final)
+                        Report(diagnostics::DiagnosticCode::InvalidInterface,
+                               syntax->CategoryRange(),
+                               "final method '" + contract.key.name +
+                                   "' cannot be redeclared");
+                    if ((*inherited)->category ==
+                            core::MethodCategory::Default &&
+                        contract.category == core::MethodCategory::Virtual)
+                        Report(diagnostics::DiagnosticCode::InvalidInterface,
+                               syntax->CategoryRange(),
+                               "default method '" + contract.key.name +
+                                   "' cannot become virtual again");
+                }
+            }
+
+            interfaceType.declaredMethods.push_back(std::move(contract));
+            const MethodContract* declared =
+                &interfaceType.declaredMethods.back();
+            if (inherited == interfaceType.methods.end())
+                interfaceType.methods.push_back(declared);
+            else
+                *inherited = declared;
+        }
+        resolving.erase(&interfaceType);
+        resolved.insert(&interfaceType);
+    };
+
+    for (const auto& interfaceType : _model._interfaces)
+        resolve(resolve, *interfaceType);
+
+    const auto validateConcreteComposition =
+        [&](const std::vector<InterfaceReference>& conformances,
+            std::string_view declarationKind) {
+            std::vector<const MethodContract*> methods;
+            for (const auto& conformance : conformances)
+                for (const MethodContract* method : conformance.type->methods) {
+                    const auto collision =
+                        std::find_if(methods.begin(), methods.end(),
+                                     [&](const MethodContract* candidate) {
+                                         return candidate->key == method->key;
+                                     });
+                    if (collision != methods.end()) {
+                        Report(
+                            diagnostics::DiagnosticCode::InvalidInterface,
+                            conformance.range,
+                            "interface composition has conflicting method '" +
+                                method->key.name + "' in " +
+                                std::string(declarationKind));
+                        continue;
+                    }
+                    methods.push_back(method);
+                }
+        };
+    for (const auto& structure : _model._structures)
+        validateConcreteComposition(structure->conformances, "structure");
+    for (const auto& enumeration : _model._enums)
+        validateConcreteComposition(enumeration->conformances, "enum");
+}
+
+void SemanticAnalyzer::ValidateInterfaceConformance() {
+    for (const auto& interfaceType : _model._interfaces)
+        for (const MethodContract& contract : interfaceType->declaredMethods) {
+            const bool requiresBody =
+                contract.category == core::MethodCategory::Default ||
+                contract.category == core::MethodCategory::Final;
+            if (requiresBody && contract.provider == nullptr)
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       contract.syntax->CategoryRange(),
+                       (contract.category == core::MethodCategory::Default
+                            ? "default"
+                            : "final") +
+                           std::string(" interface method '") +
+                           contract.key.name +
+                           "' requires exactly one out-of-line body");
+        }
+
+    const auto validate = [&](const auto& concrete,
+                              std::string_view concreteKind) {
+        std::vector<const MethodContract*> seen;
+        for (const auto& conformance : concrete.conformances) {
+            for (const MethodContract* required : conformance.type->methods) {
+                if (std::ranges::any_of(
+                        seen, [&](const MethodContract* existing) {
+                            return existing->key == required->key;
+                        }))
+                    continue;
+                seen.push_back(required);
+
+                bool implemented = false;
+                const auto methods = concrete.methods.find(
+                    EffectName(required->key.name, required->isCrashable));
+                if (methods != concrete.methods.end())
+                    for (const FunctionSymbol* method : methods->second) {
+                        const MethodContract candidate = MethodContractOf(
+                            *method, method->IsProtected()
+                                         ? MethodVisibility::Protected
+                                         : MethodVisibility::Public);
+                        if (candidate.key == required->key &&
+                            !method->IsPrivate() &&
+                            candidate.SameContract(*required)) {
+                            implemented = true;
+                            break;
+                        }
+                    }
+                if (!implemented &&
+                    required->category == core::MethodCategory::Virtual)
+                    _diagnostics.Report(
+                        diagnostics::DiagnosticCode::InvalidInterface,
+                        conformance.range,
+                        std::string(concreteKind) + " '" +
+                            concrete.displayName + "' does not implement '" +
+                            required->key.name + "' required by interface '" +
+                            required->declaredBy->displayName + "'",
+                        diagnostics::DiagnosticSeverity::Error,
+                        {{required->syntax->Range(),
+                          "required interface method"}});
+            }
+        }
+    };
+
+    for (const auto& structure : _model._structures)
+        validate(*structure, "structure");
+    for (const auto& enumeration : _model._enums)
+        validate(*enumeration, "enum");
 }
 
 void SemanticAnalyzer::ResolveStructureFields() {
@@ -6810,7 +8311,9 @@ void SemanticAnalyzer::GenerateInitializers() {
                    type.Kind() == SemanticTypeKind::String ||
                    type.Kind() == SemanticTypeKind::Pointer ||
                    type.Kind() == SemanticTypeKind::OwnedBuffer ||
-                   type.Kind() == SemanticTypeKind::OwnedSlice;
+                   type.Kind() == SemanticTypeKind::OwnedSlice ||
+                   (type.Kind() == SemanticTypeKind::Function &&
+                    type.Signature().isOnce);
         const StructureType* nested = type.Structure();
         if (nested->zero) return true;
         if (const auto found = zeroable.find(nested); found != zeroable.end())
@@ -6853,777 +8356,6 @@ void SemanticAnalyzer::GenerateInitializers() {
     }
 }
 
-void SemanticAnalyzer::GenerateJsonMethods() {
-    const auto named = [](source::SourceRange range, std::string name) {
-        return std::make_unique<core::NameExpression>(range, std::move(name));
-    };
-    const auto memberCall =
-        [&](source::SourceRange range,
-            std::unique_ptr<core::Expression> receiver, std::string member,
-            std::vector<std::unique_ptr<core::Expression>> arguments = {}) {
-            return std::make_unique<core::MemberCallExpression>(
-                range, std::move(receiver), std::move(member), range,
-                std::move(arguments));
-        };
-
-    for (const auto& structure : _model._structures) {
-        const JsonStructureMetadata* metadata =
-            _model.JsonMetadataFor(*structure->syntax);
-        if (!metadata || !metadata->writer) continue;
-        const source::SourceRange range = structure->syntax->Range();
-        const auto writeJsonMethod = structure->methods.find("writeJson");
-        if (writeJsonMethod == structure->methods.end() ||
-            writeJsonMethod->second.empty()) {
-            std::vector<std::unique_ptr<core::Statement>> statements;
-            bool declaredError = false;
-            const auto appendChecked =
-                [&](std::vector<std::unique_ptr<core::Statement>>& target,
-                    std::unique_ptr<core::Expression> expression) {
-                    if (!declaredError) {
-                        target.push_back(std::make_unique<
-                                         core::VariableDeclarationStatement>(
-                            range, nullptr, "err", std::move(expression),
-                            range));
-                        declaredError = true;
-                    } else {
-                        auto assignment =
-                            std::make_unique<core::AssignmentExpression>(
-                                range, named(range, "err"),
-                                std::move(expression));
-                        target.push_back(
-                            std::make_unique<core::ExpressionStatement>(
-                                range, std::move(assignment)));
-                    }
-
-                    auto condition = std::make_unique<core::BinaryExpression>(
-                        range, named(range, "err"), TokenType::NotEqual,
-                        std::make_unique<core::LiteralExpression>(
-                            range, TokenType::None, "none"));
-                    std::vector<std::unique_ptr<core::Statement>> failure;
-                    failure.push_back(std::make_unique<core::ReturnStatement>(
-                        range, named(range, "err")));
-                    auto branch = std::make_unique<core::ConditionalBranch>(
-                        range, std::move(condition),
-                        std::make_unique<core::BlockStatement>(
-                            range, std::move(failure)),
-                        nullptr);
-                    target.push_back(std::make_unique<core::IfStatement>(
-                        range, std::move(branch),
-                        std::vector<std::unique_ptr<core::ConditionalBranch>>{},
-                        nullptr));
-                };
-            const auto writerCall =
-                [&](std::string method,
-                    std::vector<std::unique_ptr<core::Expression>> arguments =
-                        {}) {
-                    return std::make_unique<core::MemberCallExpression>(
-                        range, named(range, "writer"), std::move(method), range,
-                        std::move(arguments), TokenType::Arrow);
-                };
-
-            std::function<bool(SemanticType)> writerSupports =
-                [&](SemanticType type) {
-                    if (type.IsNumeric() ||
-                        type.Kind() == SemanticTypeKind::Bool ||
-                        type.Kind() == SemanticTypeKind::String ||
-                        type.Kind() == SemanticTypeKind::StringView)
-                        return true;
-                    if (type.Kind() == SemanticTypeKind::OwnedSlice)
-                        return writerSupports(*type.Target());
-                    if (type.Kind() != SemanticTypeKind::Structure)
-                        return false;
-                    const JsonStructureMetadata* nested =
-                        _model.JsonMetadataFor(*type.Structure()->syntax);
-                    return nested && nested->writer == metadata->writer;
-                };
-            using ExpressionFactory =
-                std::function<std::unique_ptr<core::Expression>()>;
-            std::size_t sequenceIndex = 0;
-            std::function<void(std::vector<std::unique_ptr<core::Statement>>&,
-                               SemanticType, const ExpressionFactory&)>
-                appendValue;
-            appendValue = [&](std::vector<std::unique_ptr<core::Statement>>&
-                                  target,
-                              SemanticType type,
-                              const ExpressionFactory& value) {
-                if (type.Kind() == SemanticTypeKind::OwnedSlice) {
-                    appendChecked(target, writerCall("beginArray"));
-                    const std::string indexName =
-                        "jsonIndex" + std::to_string(sequenceIndex++);
-                    target.push_back(
-                        std::make_unique<core::VariableDeclarationStatement>(
-                            range,
-                            std::make_unique<core::TypeNode>(
-                                range, core::PrimitiveType::USize),
-                            indexName,
-                            std::make_unique<core::LiteralExpression>(
-                                range, TokenType::NumberLiteral, "0"),
-                            range));
-                    auto length = memberCall(range, value(), "len");
-                    auto condition = std::make_unique<core::BinaryExpression>(
-                        range, named(range, indexName), TokenType::Less,
-                        std::move(length));
-                    std::vector<std::unique_ptr<core::Statement>> body;
-                    appendValue(body, *type.Target(), [&]() {
-                        return std::make_unique<core::IndexExpression>(
-                            range, value(), named(range, indexName));
-                    });
-                    auto update = std::make_unique<core::UnaryExpression>(
-                        range, TokenType::Increment, named(range, indexName));
-                    target.push_back(std::make_unique<core::WhileStatement>(
-                        range, std::move(condition),
-                        std::make_unique<core::BlockStatement>(range,
-                                                               std::move(body)),
-                        nullptr, std::move(update)));
-                    appendChecked(target, writerCall("endArray"));
-                    return;
-                }
-                if (type.Kind() == SemanticTypeKind::Structure) {
-                    std::vector<std::unique_ptr<core::Expression>> arguments;
-                    arguments.push_back(named(range, "writer"));
-                    appendChecked(target,
-                                  memberCall(range, value(), "writeJson",
-                                             std::move(arguments)));
-                    return;
-                }
-                std::vector<std::unique_ptr<core::Expression>> arguments;
-                arguments.push_back(value());
-                appendChecked(target,
-                              writerCall("write", std::move(arguments)));
-            };
-
-            appendChecked(statements, writerCall("beginObject"));
-            for (const JsonFieldMetadata& jsonField : metadata->fields) {
-                const StructureField* field = nullptr;
-                for (const StructureField& candidate : structure->fields)
-                    if (candidate.syntax == jsonField.field) {
-                        field = &candidate;
-                        break;
-                    }
-                if (!field) continue;
-
-                if (!writerSupports(field->type)) {
-                    Report(diagnostics::DiagnosticCode::InvalidDecoration,
-                           field->syntax->NameRange(),
-                           "field '" + field->name + "' of type '" +
-                               field->type.Name() +
-                               "' is not JSON serializable");
-                    continue;
-                }
-
-                std::vector<std::unique_ptr<core::Expression>> keyArguments;
-                keyArguments.push_back(
-                    std::make_unique<core::LiteralExpression>(
-                        range, TokenType::StringLiteral, jsonField.name));
-                appendChecked(statements,
-                              writerCall("key", std::move(keyArguments)));
-
-                const ExpressionFactory fieldValue = [&]() {
-                    return std::make_unique<core::MemberAccessExpression>(
-                        range, named(range, "self"), field->name,
-                        field->syntax->NameRange(), TokenType::Arrow);
-                };
-                appendValue(statements, field->type, fieldValue);
-            }
-            statements.push_back(std::make_unique<core::ReturnStatement>(
-                range, writerCall("endObject")));
-
-            std::vector<std::unique_ptr<core::Parameter>> parameters;
-            auto selfType =
-                std::make_unique<core::TypeNode>(range, structure->name, true);
-            parameters.push_back(std::make_unique<core::Parameter>(
-                range,
-                std::make_unique<core::TypeNode>(
-                    range, core::TypeKind::Reference, std::move(selfType)),
-                "self", range));
-            auto writerType = std::make_unique<core::TypeNode>(
-                range, metadata->writerTypeName);
-            parameters.push_back(std::make_unique<core::Parameter>(
-                range,
-                std::make_unique<core::TypeNode>(
-                    range, core::TypeKind::Reference, std::move(writerType)),
-                "writer", range));
-            auto writeJson = std::make_unique<core::FunctionDeclaration>(
-                range, std::vector<core::FunctionModifier>{},
-                std::make_unique<core::TypeNode>(
-                    range, core::PrimitiveType::ErrorValue),
-                "writeJson", std::move(parameters),
-                std::make_unique<core::BlockStatement>(range,
-                                                       std::move(statements)),
-                range, structure->name);
-            writeJson->moduleId = structure->syntax->moduleId;
-            writeJson->sourceId = structure->syntax->sourceId;
-            RegisterFunction(*writeJson, true);
-            _model._generatedFunctions.push_back(std::move(writeJson));
-        }
-
-        const auto jsonMethod = structure->methods.find("json");
-        if (jsonMethod != structure->methods.end() &&
-            !jsonMethod->second.empty())
-            continue;
-
-        std::vector<std::unique_ptr<core::Statement>> statements;
-        auto writerInitializer = std::make_unique<core::MemberCallExpression>(
-            range, named(range, metadata->writerTypeName), "init", range,
-            std::vector<std::unique_ptr<core::Expression>>{}, TokenType::Scope);
-        statements.push_back(
-            std::make_unique<core::VariableDeclarationStatement>(
-                range, nullptr, "writer", std::move(writerInitializer), range));
-
-        std::vector<std::unique_ptr<core::Expression>> writeArguments;
-        writeArguments.push_back(std::make_unique<core::UnaryExpression>(
-            range, TokenType::Ampersand, named(range, "writer")));
-        auto writeCall = std::make_unique<core::MemberCallExpression>(
-            range, named(range, "self"), "writeJson", range,
-            std::move(writeArguments), TokenType::Arrow);
-        statements.push_back(
-            std::make_unique<core::VariableDeclarationStatement>(
-                range, nullptr, "err", std::move(writeCall), range));
-
-        auto condition = std::make_unique<core::BinaryExpression>(
-            range, named(range, "err"), TokenType::NotEqual,
-            std::make_unique<core::LiteralExpression>(range, TokenType::None,
-                                                      "none"));
-        std::vector<std::unique_ptr<core::Expression>> failureValues;
-        failureValues.push_back(std::make_unique<core::LiteralExpression>(
-            range, TokenType::None, "none"));
-        failureValues.push_back(named(range, "err"));
-        std::vector<std::unique_ptr<core::Statement>> failure;
-        failure.push_back(std::make_unique<core::ReturnStatement>(
-            range, std::make_unique<core::TupleExpression>(
-                       range, std::move(failureValues))));
-        auto branch = std::make_unique<core::ConditionalBranch>(
-            range, std::move(condition),
-            std::make_unique<core::BlockStatement>(range, std::move(failure)),
-            nullptr);
-        statements.push_back(std::make_unique<core::IfStatement>(
-            range, std::move(branch),
-            std::vector<std::unique_ptr<core::ConditionalBranch>>{}, nullptr));
-
-        auto finishCall = std::make_unique<core::MemberCallExpression>(
-            range, named(range, "writer"), "finish", range,
-            std::vector<std::unique_ptr<core::Expression>>{});
-        statements.push_back(std::make_unique<core::ReturnStatement>(
-            range, std::move(finishCall)));
-
-        auto byte =
-            std::make_unique<core::TypeNode>(range, core::PrimitiveType::U8);
-        auto bytes = std::make_unique<core::TypeNode>(
-            range, core::TypeKind::Slice, std::move(byte));
-        bytes->SetContract(core::OwnershipContract::Own);
-        std::vector<std::unique_ptr<core::TypeNode>> results;
-        results.push_back(std::move(bytes));
-        results.push_back(std::make_unique<core::TypeNode>(
-            range, core::PrimitiveType::ErrorValue));
-
-        std::vector<std::unique_ptr<core::Parameter>> parameters;
-        auto selfType =
-            std::make_unique<core::TypeNode>(range, structure->name, true);
-        parameters.push_back(std::make_unique<core::Parameter>(
-            range,
-            std::make_unique<core::TypeNode>(range, core::TypeKind::Reference,
-                                             std::move(selfType)),
-            "self", range));
-        auto json = std::make_unique<core::FunctionDeclaration>(
-            range, std::vector<core::FunctionModifier>{},
-            std::make_unique<core::TypeNode>(range, std::move(results)), "json",
-            std::move(parameters),
-            std::make_unique<core::BlockStatement>(range,
-                                                   std::move(statements)),
-            range, structure->name);
-        json->moduleId = structure->syntax->moduleId;
-        json->sourceId = structure->syntax->sourceId;
-        RegisterFunction(*json, true);
-        _model._generatedFunctions.push_back(std::move(json));
-    }
-
-    const auto none = [](source::SourceRange range) {
-        return std::make_unique<core::LiteralExpression>(range, TokenType::None,
-                                                         "none");
-    };
-    const auto assignmentStatement =
-        [](source::SourceRange range,
-           std::unique_ptr<core::Expression> destination,
-           std::unique_ptr<core::Expression> value) {
-            return std::make_unique<core::ExpressionStatement>(
-                range, std::make_unique<core::AssignmentExpression>(
-                           range, std::move(destination), std::move(value)));
-        };
-    const auto errorReturn = [&](source::SourceRange range,
-                                 std::string errorName) {
-        auto condition = std::make_unique<core::BinaryExpression>(
-            range, named(range, errorName), TokenType::NotEqual, none(range));
-        std::vector<std::unique_ptr<core::Statement>> failure;
-        failure.push_back(std::make_unique<core::ReturnStatement>(
-            range, named(range, errorName)));
-        auto branch = std::make_unique<core::ConditionalBranch>(
-            range, std::move(condition),
-            std::make_unique<core::BlockStatement>(range, std::move(failure)),
-            nullptr);
-        return std::make_unique<core::IfStatement>(
-            range, std::move(branch),
-            std::vector<std::unique_ptr<core::ConditionalBranch>>{}, nullptr);
-    };
-    const auto tupleReturn = [&](source::SourceRange range,
-                                 std::string valueName,
-                                 std::unique_ptr<core::Expression> error) {
-        std::vector<std::unique_ptr<core::Expression>> values;
-        values.push_back(named(range, std::move(valueName)));
-        values.push_back(std::move(error));
-        return std::make_unique<core::ReturnStatement>(
-            range,
-            std::make_unique<core::TupleExpression>(range, std::move(values)));
-    };
-
-    for (const auto& structure : _model._structures) {
-        const JsonStructureMetadata* metadata =
-            _model.JsonMetadataFor(*structure->syntax);
-        if (!metadata || !metadata->reader) continue;
-        const source::SourceRange range = structure->syntax->Range();
-        const auto readerCall =
-            [&](std::string method,
-                std::vector<std::unique_ptr<core::Expression>> arguments = {}) {
-                return std::make_unique<core::MemberCallExpression>(
-                    range, named(range, "reader"), std::move(method), range,
-                    std::move(arguments), TokenType::Arrow);
-            };
-        const auto selfField = [&](const StructureField& field) {
-            return std::make_unique<core::MemberAccessExpression>(
-                range, named(range, "self"), field.name,
-                field.syntax->NameRange(), TokenType::Arrow);
-        };
-
-        const auto readJsonMethod = structure->methods.find("readJson");
-        if (readJsonMethod == structure->methods.end() ||
-            readJsonMethod->second.empty()) {
-            std::vector<std::unique_ptr<core::Statement>> statements;
-            statements.push_back(
-                std::make_unique<core::VariableDeclarationStatement>(
-                    range, nullptr, "err", readerCall("beginObject"), range));
-            statements.push_back(errorReturn(range, "err"));
-
-            std::vector<std::unique_ptr<core::DestructureBinding>> firstNext;
-            firstNext.push_back(std::make_unique<core::DestructureBinding>(
-                range, "more", nullptr));
-            firstNext.push_back(std::make_unique<core::DestructureBinding>(
-                range, "err", nullptr));
-            statements.push_back(std::make_unique<core::DestructureStatement>(
-                range, std::move(firstNext), readerCall("nextObjectField"),
-                true));
-
-            std::function<bool(SemanticType)> readerSupports =
-                [&](SemanticType type) {
-                    if (type.IsNumeric() ||
-                        type.Kind() == SemanticTypeKind::Bool ||
-                        type.Kind() == SemanticTypeKind::String)
-                        return true;
-                    if (type.Kind() == SemanticTypeKind::OwnedSlice)
-                        return readerSupports(*type.Target());
-                    if (type.Kind() != SemanticTypeKind::Structure)
-                        return false;
-                    const JsonStructureMetadata* nested =
-                        _model.JsonMetadataFor(*type.Structure()->syntax);
-                    return nested && nested->reader == metadata->reader;
-                };
-            const auto containsBorrowedJsonDestination =
-                [&](const auto& self, SemanticType type) -> bool {
-                if (type.Kind() == SemanticTypeKind::Slice ||
-                    type.Kind() == SemanticTypeKind::StringView)
-                    return true;
-                return type.Kind() == SemanticTypeKind::OwnedSlice &&
-                       self(self, *type.Target());
-            };
-            using ExpressionFactory =
-                std::function<std::unique_ptr<core::Expression>()>;
-            std::size_t sequenceIndex = 0;
-            const auto appendWhenNoError =
-                [&](std::vector<std::unique_ptr<core::Statement>>& target,
-                    std::vector<std::unique_ptr<core::Statement>> success) {
-                    auto condition = std::make_unique<core::BinaryExpression>(
-                        range, named(range, "err"), TokenType::Equal,
-                        none(range));
-                    auto branch = std::make_unique<core::ConditionalBranch>(
-                        range, std::move(condition),
-                        std::make_unique<core::BlockStatement>(
-                            range, std::move(success)),
-                        nullptr);
-                    target.push_back(std::make_unique<core::IfStatement>(
-                        range, std::move(branch),
-                        std::vector<std::unique_ptr<core::ConditionalBranch>>{},
-                        nullptr));
-                };
-            std::function<void(std::vector<std::unique_ptr<core::Statement>>&,
-                               SemanticType, const ExpressionFactory&)>
-                appendReadValue;
-            appendReadValue = [&](std::vector<std::unique_ptr<core::Statement>>&
-                                      target,
-                                  SemanticType type,
-                                  const ExpressionFactory& destination) {
-                if (type.Kind() == SemanticTypeKind::OwnedSlice) {
-                    target.push_back(assignmentStatement(
-                        range, named(range, "err"), readerCall("beginArray")));
-                    std::vector<std::unique_ptr<core::Statement>> arrayBody;
-                    const std::size_t id = sequenceIndex++;
-                    const std::string valuesName =
-                        "jsonValues" + std::to_string(id);
-                    const std::string moreName =
-                        "jsonMore" + std::to_string(id);
-                    const std::string elementName =
-                        "jsonElement" + std::to_string(id);
-                    const std::string grownName =
-                        "jsonGrown" + std::to_string(id);
-                    const std::string appendErrorName =
-                        "jsonAppendError" + std::to_string(id);
-
-                    arrayBody.push_back(
-                        std::make_unique<core::VariableDeclarationStatement>(
-                            range, TypeSyntax(type, range), valuesName,
-                            none(range), range));
-
-                    std::vector<std::unique_ptr<core::Statement>> decodeBody;
-                    decodeBody.push_back(
-                        std::make_unique<core::VariableDeclarationStatement>(
-                            range,
-                            std::make_unique<core::TypeNode>(
-                                range, core::PrimitiveType::Bool),
-                            moreName, none(range), range));
-                    std::vector<std::unique_ptr<core::DestructureBinding>>
-                        firstElement;
-                    firstElement.push_back(
-                        std::make_unique<core::DestructureBinding>(
-                            range, moreName, nullptr));
-                    firstElement.push_back(
-                        std::make_unique<core::DestructureBinding>(range, "err",
-                                                                   nullptr));
-                    decodeBody.push_back(
-                        std::make_unique<core::DestructureStatement>(
-                            range, std::move(firstElement),
-                            readerCall("nextArrayElement"), false));
-
-                    std::vector<std::unique_ptr<core::Statement>> loopBody;
-                    loopBody.push_back(
-                        std::make_unique<core::VariableDeclarationStatement>(
-                            range, TypeSyntax(*type.Target(), range),
-                            elementName, none(range), range));
-                    appendReadValue(loopBody, *type.Target(), [&]() {
-                        return named(range, elementName);
-                    });
-
-                    std::vector<std::unique_ptr<core::Statement>> appendBody;
-                    std::vector<std::unique_ptr<core::Expression>> arguments;
-                    arguments.push_back(named(range, valuesName));
-                    arguments.push_back(named(range, elementName));
-                    auto append = std::make_unique<core::CallExpression>(
-                        range, named(range, "__json_slice_append"),
-                        std::move(arguments),
-                        TypeSyntax(*type.Target(), range));
-                    std::vector<std::unique_ptr<core::DestructureBinding>>
-                        appended;
-                    appended.push_back(
-                        std::make_unique<core::DestructureBinding>(
-                            range, grownName, nullptr));
-                    appended.push_back(
-                        std::make_unique<core::DestructureBinding>(
-                            range, appendErrorName, nullptr));
-                    appendBody.push_back(
-                        std::make_unique<core::DestructureStatement>(
-                            range, std::move(appended), std::move(append),
-                            true));
-                    appendBody.push_back(
-                        assignmentStatement(range, named(range, valuesName),
-                                            named(range, grownName)));
-                    appendBody.push_back(
-                        assignmentStatement(range, named(range, "err"),
-                                            named(range, appendErrorName)));
-                    appendWhenNoError(loopBody, std::move(appendBody));
-
-                    std::vector<std::unique_ptr<core::Statement>> advance;
-                    std::vector<std::unique_ptr<core::DestructureBinding>>
-                        nextElement;
-                    nextElement.push_back(
-                        std::make_unique<core::DestructureBinding>(
-                            range, moreName, nullptr));
-                    nextElement.push_back(
-                        std::make_unique<core::DestructureBinding>(range, "err",
-                                                                   nullptr));
-                    advance.push_back(
-                        std::make_unique<core::DestructureStatement>(
-                            range, std::move(nextElement),
-                            readerCall("nextArrayElement"), false));
-                    appendWhenNoError(loopBody, std::move(advance));
-
-                    auto noError = std::make_unique<core::BinaryExpression>(
-                        range, named(range, "err"), TokenType::Equal,
-                        none(range));
-                    auto loopCondition =
-                        std::make_unique<core::BinaryExpression>(
-                            range, std::move(noError), TokenType::And,
-                            named(range, moreName));
-                    decodeBody.push_back(std::make_unique<core::WhileStatement>(
-                        range, std::move(loopCondition),
-                        std::make_unique<core::BlockStatement>(
-                            range, std::move(loopBody)),
-                        nullptr));
-
-                    std::vector<std::unique_ptr<core::Statement>> assign;
-                    assign.push_back(assignmentStatement(
-                        range, destination(), named(range, valuesName)));
-                    appendWhenNoError(decodeBody, std::move(assign));
-                    appendWhenNoError(arrayBody, std::move(decodeBody));
-                    appendWhenNoError(target, std::move(arrayBody));
-                    return;
-                }
-
-                if (type.IsNumeric() || type.Kind() == SemanticTypeKind::Bool) {
-                    std::vector<std::unique_ptr<core::Expression>> arguments;
-                    arguments.push_back(std::make_unique<core::UnaryExpression>(
-                        range, TokenType::Ampersand, destination()));
-                    target.push_back(assignmentStatement(
-                        range, named(range, "err"),
-                        readerCall("read", std::move(arguments))));
-                    return;
-                }
-                if (type.Kind() == SemanticTypeKind::String) {
-                    const std::string decodedName =
-                        "jsonDecoded" + std::to_string(sequenceIndex++);
-                    target.push_back(
-                        std::make_unique<core::VariableDeclarationStatement>(
-                            range, TypeSyntax(type, range), decodedName,
-                            none(range), range));
-                    std::vector<std::unique_ptr<core::DestructureBinding>>
-                        decoded;
-                    decoded.push_back(
-                        std::make_unique<core::DestructureBinding>(
-                            range, decodedName, nullptr));
-                    decoded.push_back(
-                        std::make_unique<core::DestructureBinding>(range, "err",
-                                                                   nullptr));
-                    target.push_back(
-                        std::make_unique<core::DestructureStatement>(
-                            range, std::move(decoded), readerCall("readString"),
-                            false));
-                    std::vector<std::unique_ptr<core::Statement>> assign;
-                    assign.push_back(assignmentStatement(
-                        range, destination(), named(range, decodedName)));
-                    appendWhenNoError(target, std::move(assign));
-                    return;
-                }
-
-                std::vector<std::unique_ptr<core::Expression>> arguments;
-                arguments.push_back(named(range, "reader"));
-                target.push_back(assignmentStatement(
-                    range, named(range, "err"),
-                    memberCall(range, destination(), "readJson",
-                               std::move(arguments))));
-            };
-
-            std::vector<std::unique_ptr<core::ConditionalBranch>> branches;
-            for (const JsonFieldMetadata& jsonField : metadata->fields) {
-                const StructureField* field = nullptr;
-                for (const StructureField& candidate : structure->fields)
-                    if (candidate.syntax == jsonField.field) {
-                        field = &candidate;
-                        break;
-                    }
-                if (!field) continue;
-
-                if (!readerSupports(field->type)) {
-                    Report(
-                        diagnostics::DiagnosticCode::InvalidDecoration,
-                        field->syntax->NameRange(),
-                        "field '" + field->name + "' of type '" +
-                            field->type.Name() +
-                            "' cannot be JSON deserialized" +
-                            (containsBorrowedJsonDestination(
-                                 containsBorrowedJsonDestination, field->type)
-                                 ? " because it does not own its decoded "
-                                   "value"
-                                 : ""));
-                    continue;
-                }
-
-                std::vector<std::unique_ptr<core::Expression>> keyArguments;
-                keyArguments.push_back(
-                    std::make_unique<core::LiteralExpression>(
-                        range, TokenType::StringLiteral, jsonField.name));
-                auto keyCondition =
-                    readerCall("keyIs", std::move(keyArguments));
-                std::vector<std::unique_ptr<core::Statement>> body;
-                appendReadValue(body, field->type,
-                                [&]() { return selfField(*field); });
-                branches.push_back(std::make_unique<core::ConditionalBranch>(
-                    range, std::move(keyCondition),
-                    std::make_unique<core::BlockStatement>(range,
-                                                           std::move(body)),
-                    nullptr));
-            }
-
-            std::vector<std::unique_ptr<core::Statement>> unknown;
-            unknown.push_back(assignmentStatement(range, named(range, "err"),
-                                                  readerCall("skipValue")));
-            std::unique_ptr<core::IfStatement> dispatch;
-            if (branches.empty()) {
-                dispatch = nullptr;
-            } else {
-                auto primary = std::move(branches.front());
-                branches.erase(branches.begin());
-                dispatch = std::make_unique<core::IfStatement>(
-                    range, std::move(primary), std::move(branches),
-                    std::make_unique<core::BlockStatement>(range,
-                                                           std::move(unknown)));
-            }
-
-            std::vector<std::unique_ptr<core::Statement>> loopBody;
-            if (dispatch) {
-                loopBody.push_back(std::move(dispatch));
-            } else {
-                loopBody.push_back(assignmentStatement(
-                    range, named(range, "err"), readerCall("skipValue")));
-            }
-
-            auto successfulField = std::make_unique<core::BinaryExpression>(
-                range, named(range, "err"), TokenType::Equal, none(range));
-            std::vector<std::unique_ptr<core::DestructureBinding>> next;
-            next.push_back(std::make_unique<core::DestructureBinding>(
-                range, "more", nullptr));
-            next.push_back(std::make_unique<core::DestructureBinding>(
-                range, "err", nullptr));
-            std::vector<std::unique_ptr<core::Statement>> advance;
-            advance.push_back(std::make_unique<core::DestructureStatement>(
-                range, std::move(next), readerCall("nextObjectField"), false));
-            auto advanceBranch = std::make_unique<core::ConditionalBranch>(
-                range, std::move(successfulField),
-                std::make_unique<core::BlockStatement>(range,
-                                                       std::move(advance)),
-                nullptr);
-            loopBody.push_back(std::make_unique<core::IfStatement>(
-                range, std::move(advanceBranch),
-                std::vector<std::unique_ptr<core::ConditionalBranch>>{},
-                nullptr));
-
-            auto noError = std::make_unique<core::BinaryExpression>(
-                range, named(range, "err"), TokenType::Equal, none(range));
-            auto condition = std::make_unique<core::BinaryExpression>(
-                range, std::move(noError), TokenType::And,
-                named(range, "more"));
-            statements.push_back(std::make_unique<core::WhileStatement>(
-                range, std::move(condition),
-                std::make_unique<core::BlockStatement>(range,
-                                                       std::move(loopBody)),
-                nullptr));
-            statements.push_back(std::make_unique<core::ReturnStatement>(
-                range, named(range, "err")));
-
-            std::vector<std::unique_ptr<core::Parameter>> parameters;
-            parameters.push_back(std::make_unique<core::Parameter>(
-                range,
-                std::make_unique<core::TypeNode>(
-                    range, core::TypeKind::Reference,
-                    std::make_unique<core::TypeNode>(range, structure->name)),
-                "self", range));
-            parameters.push_back(std::make_unique<core::Parameter>(
-                range,
-                std::make_unique<core::TypeNode>(
-                    range, core::TypeKind::Reference,
-                    std::make_unique<core::TypeNode>(range,
-                                                     metadata->readerTypeName)),
-                "reader", range));
-            auto readJson = std::make_unique<core::FunctionDeclaration>(
-                range, std::vector<core::FunctionModifier>{},
-                std::make_unique<core::TypeNode>(
-                    range, core::PrimitiveType::ErrorValue),
-                "readJson", std::move(parameters),
-                std::make_unique<core::BlockStatement>(range,
-                                                       std::move(statements)),
-                range, structure->name);
-            readJson->moduleId = structure->syntax->moduleId;
-            readJson->sourceId = structure->syntax->sourceId;
-            RegisterFunction(*readJson, true);
-            _model._generatedFunctions.push_back(std::move(readJson));
-        }
-
-        const auto fromJsonMethod = structure->methods.find("fromJson");
-        if (fromJsonMethod != structure->methods.end() &&
-            !fromJsonMethod->second.empty())
-            continue;
-
-        std::vector<std::unique_ptr<core::Statement>> statements;
-        std::vector<std::unique_ptr<core::Expression>> sourceArgument;
-        sourceArgument.push_back(named(range, "source"));
-        statements.push_back(
-            std::make_unique<core::VariableDeclarationStatement>(
-                range, nullptr, "reader",
-                std::make_unique<core::MemberCallExpression>(
-                    range, named(range, metadata->readerTypeName), "init",
-                    range, std::move(sourceArgument), TokenType::Scope),
-                range));
-        statements.push_back(
-            std::make_unique<core::VariableDeclarationStatement>(
-                range, nullptr, "value",
-                std::make_unique<core::MemberCallExpression>(
-                    range, named(range, structure->name), "zero", range,
-                    std::vector<std::unique_ptr<core::Expression>>{},
-                    TokenType::Scope),
-                range));
-
-        std::vector<std::unique_ptr<core::Expression>> readArguments;
-        readArguments.push_back(std::make_unique<core::UnaryExpression>(
-            range, TokenType::Ampersand, named(range, "reader")));
-        statements.push_back(
-            std::make_unique<core::VariableDeclarationStatement>(
-                range, nullptr, "err",
-                memberCall(range, named(range, "value"), "readJson",
-                           std::move(readArguments)),
-                range));
-
-        const auto appendFailure = [&]() {
-            auto condition = std::make_unique<core::BinaryExpression>(
-                range, named(range, "err"), TokenType::NotEqual, none(range));
-            std::vector<std::unique_ptr<core::Statement>> failure;
-            failure.push_back(tupleReturn(range, "value", named(range, "err")));
-            auto branch = std::make_unique<core::ConditionalBranch>(
-                range, std::move(condition),
-                std::make_unique<core::BlockStatement>(range,
-                                                       std::move(failure)),
-                nullptr);
-            statements.push_back(std::make_unique<core::IfStatement>(
-                range, std::move(branch),
-                std::vector<std::unique_ptr<core::ConditionalBranch>>{},
-                nullptr));
-        };
-        appendFailure();
-        statements.push_back(assignmentStatement(
-            range, named(range, "err"),
-            memberCall(range, named(range, "reader"), "finish")));
-        appendFailure();
-        statements.push_back(tupleReturn(range, "value", none(range)));
-
-        auto byte = std::make_unique<core::TypeNode>(
-            range, core::PrimitiveType::U8, true);
-        auto sourceType = std::make_unique<core::TypeNode>(
-            range, core::TypeKind::Slice, std::move(byte));
-        std::vector<std::unique_ptr<core::Parameter>> parameters;
-        parameters.push_back(std::make_unique<core::Parameter>(
-            range, std::move(sourceType), "source", range));
-        std::vector<std::unique_ptr<core::TypeNode>> results;
-        results.push_back(
-            std::make_unique<core::TypeNode>(range, structure->name));
-        results.push_back(std::make_unique<core::TypeNode>(
-            range, core::PrimitiveType::ErrorValue));
-        auto fromJson = std::make_unique<core::FunctionDeclaration>(
-            range, std::vector<core::FunctionModifier>{},
-            std::make_unique<core::TypeNode>(range, std::move(results)),
-            "fromJson", std::move(parameters),
-            std::make_unique<core::BlockStatement>(range,
-                                                   std::move(statements)),
-            range, structure->name);
-        fromJson->moduleId = structure->syntax->moduleId;
-        fromJson->sourceId = structure->syntax->sourceId;
-        RegisterFunction(*fromJson, true);
-        _model._generatedFunctions.push_back(std::move(fromJson));
-    }
-}
-
 void SemanticAnalyzer::CheckMethodAccess(const FunctionSymbol& function,
                                          source::SourceRange range) {
     if (function.Name().ends_with("::tear"))
@@ -7631,12 +8363,69 @@ void SemanticAnalyzer::CheckMethodAccess(const FunctionSymbol& function,
                "tear is compiler-only and cannot be called directly");
     if (function.IsPrivate() &&
         ((function.Owner() && CurrentOwner() != function.Owner()) ||
-         (function.EnumOwner() && CurrentEnumOwner() != function.EnumOwner())))
+         (function.EnumOwner() &&
+          CurrentEnumOwner() != function.EnumOwner())) &&
+        !HasPairedTestAccess(function.Owner()
+                                 ? function.Owner()->syntax->moduleId
+                                 : function.EnumOwner()->syntax->moduleId)) {
+        const std::string owner = function.Owner()
+                                      ? function.Owner()->displayName
+                                      : function.EnumOwner()->displayName;
+        const std::string name = function.Declaration()
+                                     ? function.Declaration()->Name()
+                                     : function.Name();
         Report(diagnostics::DiagnosticCode::PrivateAccess, range,
-               "method '" + function.Name() + "' is private");
+               "method '" + owner + "::" + name + "' is private");
+    }
+    if (function.IsProtected()) {
+        const InterfaceType* declaringInterface = function.InterfaceOwner();
+        const MethodKey key = MethodKeyOf(function);
+        const auto findDeclaration = [&](const auto& conformances) {
+            for (const auto& conformance : conformances)
+                for (const MethodContract* contract : conformance.type->methods)
+                    if (contract->key == key &&
+                        contract->visibility == MethodVisibility::Protected)
+                        return contract->declaredBy;
+            return static_cast<const InterfaceType*>(nullptr);
+        };
+        if (declaringInterface == nullptr && function.Owner())
+            declaringInterface =
+                findDeclaration(function.Owner()->conformances);
+        if (declaringInterface == nullptr && function.EnumOwner())
+            declaringInterface =
+                findDeclaration(function.EnumOwner()->conformances);
+
+        bool accessible = false;
+        if (const InterfaceType* caller = CurrentInterfaceOwner())
+            accessible =
+                caller == declaringInterface ||
+                std::ranges::find(caller->ancestors, declaringInterface) !=
+                    caller->ancestors.end();
+        if (CurrentOwner())
+            accessible = std::ranges::find(CurrentOwner()->conformanceClosure,
+                                           declaringInterface) !=
+                         CurrentOwner()->conformanceClosure.end();
+        if (CurrentEnumOwner())
+            accessible =
+                std::ranges::find(CurrentEnumOwner()->conformanceClosure,
+                                  declaringInterface) !=
+                CurrentEnumOwner()->conformanceClosure.end();
+        if (!accessible) {
+            const std::string name = function.Declaration()
+                                         ? function.Declaration()->Name()
+                                         : function.Name();
+            Report(diagnostics::DiagnosticCode::PrivateAccess, range,
+                   "method '" + name + "' is protected");
+        }
+    }
     if (function.IsUnsafe() ||
         (function.ReturnType().IsImmovable() && !_inZero))
         RequireUnsafe(range);
+}
+
+bool SemanticAnalyzer::HasPairedTestAccess(const std::string& module) const {
+    const auto pair = _testPairs.find(_currentModule);
+    return pair != _testPairs.end() && pair->second == module;
 }
 
 void SemanticAnalyzer::CheckTransfer(const core::Expression& expression,
@@ -7646,8 +8435,19 @@ void SemanticAnalyzer::CheckTransfer(const core::Expression& expression,
     while (source->Kind() == core::AstNodeKind::ParenthesizedExpression)
         source =
             &static_cast<const core::ParenthesizedExpression&>(*source).Inner();
+    if (source->Kind() == core::AstNodeKind::AwaitExpression &&
+        static_cast<const core::AwaitExpression&>(*source).ForwardsFailure()) {
+        if (type.IsImmovable())
+            Report(diagnostics::DiagnosticCode::NonCopyableValue,
+                   expression.Range(),
+                   "an immovable async completion cannot be transferred");
+        _model._transfers.insert_or_assign(&expression, TransferKind::Direct);
+        return;
+    }
     const bool semanticDefault = IsNoneLiteral(*source);
     const SemanticType sourceType = _model.TypeOf(expression);
+    if (CanImplicitlyConvertInterfaceReference(sourceType, type))
+        type = sourceType;
     if (sourceType.ContainsOwnedBuffer()) type = sourceType;
     const Symbol* sourceSymbol =
         source->Kind() == core::AstNodeKind::NameExpression
@@ -7699,7 +8499,8 @@ void SemanticAnalyzer::CheckTransfer(const core::Expression& expression,
             type, consumingOwnership);
         return;
     }
-    if (expression.Kind() == core::AstNodeKind::BuildExpression ||
+    if (expression.Kind() == core::AstNodeKind::TryExpression ||
+        expression.Kind() == core::AstNodeKind::BuildExpression ||
         expression.Kind() == core::AstNodeKind::CallExpression ||
         expression.Kind() == core::AstNodeKind::AnonymousFunctionExpression) {
         _model._transfers.insert_or_assign(&expression, TransferKind::Direct);
@@ -7756,7 +8557,7 @@ void SemanticAnalyzer::CheckTransfer(const core::Expression& expression,
         type.Kind() == SemanticTypeKind::Array) {
         const auto& array =
             static_cast<const core::ArrayExpression&>(expression);
-        if (!array.IsRepeat() || array.Length() <= 1) {
+        if (!array.IsRepeat() || type.Length() <= 1) {
             for (const auto& element : array.Elements())
                 CheckTransfer(*element, *type.Target(), consumingOwnership);
             _model._transfers.insert_or_assign(&expression,
@@ -7935,11 +8736,12 @@ SemanticType SemanticAnalyzer::AnalyzeBuild(
     return type;
 }
 
-SemanticType SemanticAnalyzer::AnalyzeStructureCall(
+SemanticType SemanticAnalyzer::AnalyzeMethodCall(
     const core::MemberCallExpression& expression, SemanticType receiver) {
     const bool isStatic = expression.Access() == TokenType::Scope;
     const StructureType* owner = nullptr;
     const EnumType* enumOwner = nullptr;
+    const InterfaceType* interfaceOwner = nullptr;
     if (isStatic) {
         if (expression.Receiver().Kind() == core::AstNodeKind::NameExpression) {
             const Symbol* type = _currentScope->Lookup(
@@ -7949,17 +8751,27 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                 owner = type->Type().Structure();
             if (type && type->Kind() == SymbolKind::EnumType)
                 enumOwner = type->Type().Enum();
+            if (type && type->Kind() == SymbolKind::InterfaceType)
+                interfaceOwner = type->Type().Interface();
         }
     } else {
         if (receiver.Kind() == SemanticTypeKind::Structure ||
-            receiver.Kind() == SemanticTypeKind::Enum) {
+            receiver.Kind() == SemanticTypeKind::Enum ||
+            receiver.Kind() == SemanticTypeKind::Interface) {
             if (expression.Access() != TokenType::Dot)
                 Report(diagnostics::DiagnosticCode::InvalidMember,
                        expression.Range(), "value receivers use '.'");
             if (receiver.Kind() == SemanticTypeKind::Structure)
                 owner = receiver.Structure();
-            else
+            else if (receiver.Kind() == SemanticTypeKind::Enum)
                 enumOwner = receiver.Enum();
+            else {
+                interfaceOwner = receiver.Interface();
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       expression.Receiver().Range(),
+                       "interface methods require a checked-reference "
+                       "receiver");
+            }
         } else if (receiver.Kind() == SemanticTypeKind::Pointer ||
                    receiver.Kind() == SemanticTypeKind::Reference) {
             if (expression.Access() != TokenType::Arrow)
@@ -7970,16 +8782,178 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                 owner = receiver.Target()->Structure();
             else if (receiver.Target()->Kind() == SemanticTypeKind::Enum)
                 enumOwner = receiver.Target()->Enum();
+            else if (receiver.Target()->Kind() == SemanticTypeKind::Interface)
+                interfaceOwner = receiver.Target()->Interface();
             if (receiver.Kind() == SemanticTypeKind::Pointer)
                 RequireUnsafe(expression.Range());
         }
     }
+
+    if (isStatic && interfaceOwner) {
+        std::vector<const MethodContract*> contracts;
+        std::vector<const FunctionSymbol*> providers;
+        for (const MethodContract* contract : interfaceOwner->methods)
+            if (contract->key.name == expression.Member() &&
+                contract->isCrashable == expression.IsCrashable() &&
+                contract->provider != nullptr) {
+                contracts.push_back(contract);
+                providers.push_back(contract->provider);
+            }
+        if (providers.empty()) {
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   expression.MemberRange(),
+                   "interface provider '" + interfaceOwner->displayName +
+                       "::" + expression.Member() + "' does not exist");
+            for (const auto& argument : expression.Arguments())
+                AnalyzeExpression(*argument);
+            return SemanticType::Error();
+        }
+        if (expression.Arguments().empty()) {
+            Report(diagnostics::DiagnosticCode::WrongArgumentCount,
+                   expression.Range(),
+                   "a qualified interface provider call requires an explicit "
+                   "receiver");
+            return SemanticType::Error();
+        }
+
+        const SemanticType explicitReceiver =
+            AnalyzeExpression(*expression.Arguments().front());
+        std::vector<const core::Expression*> trailing;
+        std::vector<SemanticType> trailingTypes;
+        trailing.reserve(expression.Arguments().size() - 1);
+        trailingTypes.reserve(expression.Arguments().size() - 1);
+        for (std::size_t index = 1; index < expression.Arguments().size();
+             ++index) {
+            trailing.push_back(expression.Arguments()[index].get());
+            trailingTypes.push_back(
+                AnalyzeExpression(*expression.Arguments()[index]));
+        }
+
+        std::vector<const FunctionSymbol*> receiverCompatible;
+        for (const FunctionSymbol* candidate : providers) {
+            if (candidate->ParameterTypes().empty()) continue;
+            const SemanticType expectedReceiver =
+                candidate->ParameterTypes().front();
+            if (IsAssignable(expectedReceiver, explicitReceiver) ||
+                CanReborrow(expectedReceiver, explicitReceiver))
+                receiverCompatible.push_back(candidate);
+        }
+        const std::string qualifiedName =
+            interfaceOwner->displayName + "::" + expression.Member();
+        const FunctionSymbol* provider = ResolveOverloadFromTypes(
+            qualifiedName, receiverCompatible, trailing, trailingTypes,
+            expression.Range(), false, explicitReceiver);
+        if (provider == nullptr) {
+            return SemanticType::Error();
+        }
+
+        const auto selected = std::ranges::find(providers, provider);
+        if (selected == providers.end()) return SemanticType::Error();
+        const MethodContract* qualified = contracts[static_cast<std::size_t>(
+            std::distance(providers.begin(), selected))];
+        const auto origin = [](const MethodContract* contract) {
+            while (contract != nullptr && contract->inherited != nullptr)
+                contract = contract->inherited;
+            return contract;
+        };
+        const MethodContract* callerContract = nullptr;
+        const MethodKey callerKey =
+            _currentFunction ? MethodKeyOf(*_currentFunction) : MethodKey{};
+        if (const InterfaceType* caller = CurrentInterfaceOwner())
+            for (const MethodContract* method : caller->methods)
+                if (method->key == callerKey) callerContract = method;
+        const auto findConcreteContract = [&](const auto* concrete) {
+            if (concrete == nullptr) return;
+            for (const auto& conformance : concrete->conformances)
+                for (const MethodContract* method : conformance.type->methods)
+                    if (method->key == callerKey && callerContract == nullptr)
+                        callerContract = method;
+        };
+        findConcreteContract(CurrentOwner());
+        findConcreteContract(CurrentEnumOwner());
+        if (_currentFunction == nullptr || callerContract == nullptr ||
+            origin(callerContract) != origin(qualified)) {
+            Report(diagnostics::DiagnosticCode::InvalidInterface,
+                   expression.Range(),
+                   "qualified interface providers may only be called from an "
+                   "override in the same method lineage");
+            return SemanticType::Error();
+        }
+
+        for (std::size_t index = 0; index < trailing.size(); ++index)
+            AnalyzeExpression(*trailing[index],
+                              provider->ParameterTypes()[index + 1]);
+        for (std::size_t index = 0; index < expression.Arguments().size();
+             ++index)
+            CheckTransfer(*expression.Arguments()[index],
+                          provider->ParameterTypes()[index],
+                          provider->ParameterContract(index) ==
+                              core::OwnershipContract::Own);
+        ValidateCrashableCall(expression.IsCrashable(), provider->Signature(),
+                              provider, expression.Range());
+        CheckMethodAccess(*provider, expression.MemberRange());
+        if (_currentFunction) _functionCalls[_currentFunction].insert(provider);
+        _model._methods[&expression] = provider;
+        _model._qualifiedInterfaceProviderCalls.insert(&expression);
+        return provider->ReturnType().WithoutConst();
+    }
+
     const auto* methods = owner       ? &owner->methods
                           : enumOwner ? &enumOwner->methods
                                       : nullptr;
     const std::string methodName =
         EffectName(expression.Member(), expression.IsCrashable());
-    if (!methods || !methods->contains(methodName)) {
+    std::vector<const FunctionSymbol*> overloads;
+    std::vector<std::pair<const FunctionSymbol*, const MethodContract*>>
+        inheritedInterfaceOverloads;
+    if (methods) {
+        const auto concrete = methods->find(methodName);
+        if (concrete != methods->end())
+            overloads.insert(overloads.end(), concrete->second.begin(),
+                             concrete->second.end());
+    }
+    const std::size_t concreteOverloadCount = overloads.size();
+    if (interfaceOwner) {
+        for (const MethodContract* contract : interfaceOwner->methods)
+            if (contract->key.name == expression.Member() &&
+                contract->isCrashable == expression.IsCrashable() &&
+                contract->callable)
+                overloads.push_back(contract->callable);
+    } else if (owner || enumOwner) {
+        const auto& conformances =
+            owner ? owner->conformances : enumOwner->conformances;
+        for (const InterfaceReference& conformance : conformances) {
+            for (const MethodContract* contract : conformance.type->methods) {
+                if (contract->key.name != expression.Member() ||
+                    contract->isCrashable != expression.IsCrashable() ||
+                    contract->callable == nullptr ||
+                    contract->provider == nullptr ||
+                    (contract->category != core::MethodCategory::Default &&
+                     contract->category != core::MethodCategory::Final))
+                    continue;
+
+                bool shadowed = false;
+                for (std::size_t index = 0;
+                     index < concreteOverloadCount && !shadowed; ++index) {
+                    const FunctionSymbol* candidate = overloads[index];
+                    shadowed = MethodContractOf(
+                                   *candidate, candidate->IsProtected()
+                                                   ? MethodVisibility::Protected
+                                                   : MethodVisibility::Public)
+                                   .key == contract->key;
+                }
+                const bool duplicate = std::ranges::any_of(
+                    inheritedInterfaceOverloads, [&](const auto& inherited) {
+                        return inherited.second->key == contract->key;
+                    });
+                if (shadowed || duplicate) continue;
+                overloads.push_back(contract->callable);
+                inheritedInterfaceOverloads.emplace_back(contract->callable,
+                                                         contract);
+            }
+        }
+    }
+    if (overloads.empty()) {
         if (owner && expression.Member() == "tear") {
             Report(diagnostics::DiagnosticCode::InvalidLifecycle,
                    expression.MemberRange(),
@@ -7990,7 +8964,6 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                expression.MemberRange(), "unknown method '" + methodName + "'");
         return SemanticType::Error();
     }
-    const auto& overloads = methods->at(methodName);
     const FunctionSymbol* function =
         overloads.size() == 1
             ? overloads.front()
@@ -7998,6 +8971,29 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                               expression.Range(), isStatic, receiver);
     if (!function) return SemanticType::Error();
     _model._methods[&expression] = function;
+    const MethodContract* interfaceContract = nullptr;
+    if (interfaceOwner) {
+        for (const MethodContract* contract : interfaceOwner->methods)
+            if (contract->callable == function) {
+                _model._interfaceMethods[&expression] = contract;
+                interfaceContract = contract;
+                break;
+            }
+    } else {
+        const auto inherited = std::ranges::find_if(
+            inheritedInterfaceOverloads,
+            [&](const auto& candidate) { return candidate.first == function; });
+        if (inherited != inheritedInterfaceOverloads.end()) {
+            interfaceContract = inherited->second;
+            _model._interfaceMethods[&expression] = interfaceContract;
+            if (receiver.Kind() == SemanticTypeKind::Pointer)
+                Report(diagnostics::DiagnosticCode::InvalidInterface,
+                       expression.Receiver().Range(),
+                       "inherited interface methods require a value or "
+                       "checked-reference receiver");
+        }
+    }
+    ValidateAsyncCall(expression, function->Signature(), function);
     ValidateCrashableCall(expression.IsCrashable(), function->Signature(),
                           function, expression.Range());
     if (_currentFunction) _functionCalls[_currentFunction].insert(function);
@@ -8025,7 +9021,8 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
         } else {
             SemanticType target =
                 receiver.Kind() == SemanticTypeKind::Structure ||
-                        receiver.Kind() == SemanticTypeKind::Enum
+                        receiver.Kind() == SemanticTypeKind::Enum ||
+                        receiver.Kind() == SemanticTypeKind::Interface
                     ? PlaceType(expression.Receiver())
                     : *receiver.Target();
             if (target.IsError())
@@ -8050,7 +9047,11 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
     arguments.reserve(expression.Arguments().size());
     for (const auto& argument : expression.Arguments())
         arguments.push_back(argument.get());
-    std::size_t required = function->ParameterTypes().size() - offset;
+    const bool variadic = function->Declaration() != nullptr &&
+                          function->Declaration()->HasVariadicPack();
+    const std::size_t fixedArgumentCount =
+        function->ParameterTypes().size() - offset;
+    std::size_t required = fixedArgumentCount;
     if (const auto* declaration = function->Declaration()) {
         for (std::size_t index = offset;
              index < declaration->Parameters().size(); ++index)
@@ -8058,7 +9059,7 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                 required = index - offset;
                 break;
             }
-        if (arguments.size() >= required &&
+        if (!variadic && arguments.size() >= required &&
             arguments.size() + offset <= declaration->Parameters().size()) {
             for (std::size_t index = arguments.size() + offset;
                  index < declaration->Parameters().size(); ++index)
@@ -8068,35 +9069,65 @@ SemanticType SemanticAnalyzer::AnalyzeStructureCall(
                 _model._callArguments[&expression] = arguments;
         }
     }
-    if (arguments.size() + offset != function->ParameterTypes().size())
+    if ((!variadic &&
+         arguments.size() + offset != function->ParameterTypes().size()) ||
+        (variadic && arguments.size() < required))
         Report(diagnostics::DiagnosticCode::WrongArgumentCount,
                expression.Range(),
                "method expects " +
-                   (required != function->ParameterTypes().size() - offset
+                   (variadic ? "at least " + std::to_string(required)
+                    : required != fixedArgumentCount
                         ? "between " + std::to_string(required) + " and " +
-                              std::to_string(function->ParameterTypes().size() -
-                                             offset)
-                        : std::to_string(function->ParameterTypes().size() -
-                                         offset)) +
+                              std::to_string(fixedArgumentCount)
+                        : std::to_string(fixedArgumentCount)) +
                    " argument(s), found " +
                    std::to_string(expression.Arguments().size()));
+    std::vector<SemanticType> shapeTypes;
+    std::vector<core::OwnershipContract> shapeContracts;
+    if (variadic && interfaceContract != nullptr) {
+        shapeTypes.reserve(arguments.size());
+        shapeContracts.reserve(arguments.size());
+    }
     for (std::size_t i = 0; i < arguments.size(); ++i) {
+        const bool fixed = i + offset < function->ParameterTypes().size();
         const SemanticType expected =
-            i + offset < function->ParameterTypes().size()
-                ? function->ParameterTypes()[i + offset]
-                : SemanticType::Error();
+            fixed ? function->ParameterTypes()[i + offset]
+                  : SemanticType::Error();
         const bool provided = i < expression.Arguments().size();
         const SemanticType actual =
-            provided ? AnalyzeExpression(*arguments[i], expected)
+            provided ? (fixed ? AnalyzeExpression(*arguments[i], expected)
+                              : AnalyzeExpression(*arguments[i]))
                      : _model.TypeOf(*arguments[i]);
+        const core::OwnershipContract contract =
+            fixed ? function->ParameterContract(i + offset)
+                  : core::OwnershipContract::None;
         if (provided)
-            CheckTransfer(*arguments[i], expected,
-                          i + offset < function->ParameterTypes().size() &&
-                              function->ParameterContract(i + offset) ==
-                                  core::OwnershipContract::Own);
-        if (!IsAssignable(expected, actual) && !CanReborrow(expected, actual))
+            CheckTransfer(*arguments[i], fixed ? expected : actual,
+                          contract == core::OwnershipContract::Own);
+        if (fixed && !IsAssignable(expected, actual) &&
+            !CanReborrow(expected, actual))
             Report(diagnostics::DiagnosticCode::IncompatibleArgument,
                    arguments[i]->Range(), TypeMismatch(expected, actual));
+        if (variadic && interfaceContract != nullptr) {
+            shapeTypes.push_back(actual);
+            shapeContracts.push_back(contract);
+        }
+    }
+    if (variadic && interfaceContract != nullptr &&
+        std::ranges::none_of(
+            shapeTypes, [](SemanticType type) { return type.IsError(); })) {
+        const MethodContract* origin = interfaceContract;
+        while (origin->inherited != nullptr) origin = origin->inherited;
+        VariadicShape shape = NormalizeVariadicShape(std::move(shapeTypes),
+                                                     std::move(shapeContracts));
+        _model._interfaceVariadicCallShapes.insert_or_assign(&expression,
+                                                             shape);
+        std::vector<VariadicShape>& family =
+            _model._interfaceVariadicShapes[origin];
+        const auto position = std::ranges::lower_bound(family, shape.key, {},
+                                                       &VariadicShape::key);
+        if (position == family.end() || position->key != shape.key)
+            family.insert(position, std::move(shape));
     }
     return function->ReturnType().WithoutConst();
 }

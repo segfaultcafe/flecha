@@ -1,6 +1,11 @@
 #include "semantic/control_flow_graph.hpp"
 
+#include <algorithm>
+#include <map>
+#include <set>
 #include <utility>
+
+#include "core/ast_walk.hpp"
 namespace flecha::semantic {
 namespace {
 class GraphBuilder final {
@@ -17,6 +22,7 @@ class GraphBuilder final {
                 _graph.nodes[jump].successors.push_back(target->second);
             }
         }
+        SpecializeCheckedPaths();
         for (NodeId node = 0; node < _graph.nodes.size(); ++node) {
             for (NodeId successor : _graph.nodes[node].successors) {
                 _graph.nodes[successor].predecessors.push_back(node);
@@ -34,10 +40,77 @@ class GraphBuilder final {
             }
         }
 
+        if (function.IsAsync()) PlanTaskScopeExits();
         return std::move(_graph);
     }
 
    private:
+    bool HasTry(const core::Expression& expression) const {
+        bool found = false;
+        unsigned functions = 0;
+        core::WalkAst(expression, [&](core::AstNode& node, bool entering) {
+            if (node.Kind() == core::AstNodeKind::AnonymousFunctionExpression) {
+                if (entering)
+                    ++functions;
+                else
+                    --functions;
+            }
+            if (entering && functions == 0 &&
+                node.Kind() == core::AstNodeKind::TryExpression)
+                found = true;
+        });
+        return found;
+    }
+
+    NodeId BuildTryAction(const core::Expression& expression, NodeId action,
+                          bool deferred = false) {
+        const auto* previous = _tryEvaluation;
+        _tryEvaluation = &expression;
+        const NodeId body = deferred ? BuildExpressionBody(expression, action)
+                                     : BuildExpression(expression, action);
+        _tryEvaluation = previous;
+        return body;
+    }
+
+    void PlanTaskScopeExits() {
+        for (NodeId id = 0; id < _graph.nodes.size(); ++id) {
+            const FlowNode& node = _graph.nodes[id];
+            if (!node.reachable) continue;
+            if (node.memoryReturn || node.failureExit ||
+                node.propagationReturn) {
+                _graph.taskScopeExits.push_back(
+                    {id,
+                     std::nullopt,
+                     TaskScopeExitKind::CancelAndDrain,
+                     {node.scopes.rbegin(), node.scopes.rend()}});
+                continue;
+            }
+            // Cross-scope jumps are diagnosed separately, never treated as
+            // implicit permission to enter or abandon a task scope.
+            if (node.transfer &&
+                node.transfer->Kind() == core::AstNodeKind::JumpToStatement)
+                continue;
+            for (NodeId successor : node.successors) {
+                const auto& target = _graph.nodes[successor].scopes;
+                std::size_t common = 0;
+                while (common < node.scopes.size() && common < target.size() &&
+                       node.scopes[common] == target[common])
+                    ++common;
+                if (common == node.scopes.size()) continue;
+                TaskScopeExit exit{id,
+                                   successor,
+                                   node.transfer
+                                       ? TaskScopeExitKind::CancelAndDrain
+                                       : TaskScopeExitKind::Join,
+                                   {}};
+                for (std::size_t index = node.scopes.size(); index > common;
+                     --index)
+                    exit.scopes.push_back(node.scopes[index - 1]);
+                _graph.taskScopeExits.push_back(std::move(exit));
+            }
+        }
+    }
+
     NodeId AddNode(std::vector<NodeId> successors) {
         const NodeId node = _graph.nodes.size();
         _graph.nodes.push_back(FlowNode{});
@@ -68,6 +141,221 @@ class GraphBuilder final {
         return next;
     }
 
+    NodeId BuildPeekBlock(const core::TryExpression& attempt, NodeId next) {
+        const core::BlockStatement& block = *attempt.PeekBody();
+        _graph.scopeParents[&block] =
+            _scopes.empty() ? nullptr : _scopes.back();
+        _scopes.push_back(&block);
+        const NodeId end = AddNode({next});
+        next = end;
+        for (auto statement = block.Statements().rbegin();
+             statement != block.Statements().rend(); ++statement)
+            next = BuildStatement(**statement, next);
+        if (const auto* binding = attempt.PeekBinding()) {
+            const Symbol* symbol = _model.DeclaredSymbol(*binding);
+            if (symbol != nullptr) _graph.symbolScopes.emplace(symbol, &block);
+            const NodeId initialize = AddNode({next});
+            _graph.nodes[initialize].reset = symbol;
+            _graph.nodes[initialize].write = symbol;
+            _graph.nodes[initialize].peekInitialization = &attempt;
+            next = initialize;
+        }
+        _scopes.pop_back();
+        return next;
+    }
+
+    static const core::Expression& Unwrap(const core::Expression& expression) {
+        if (expression.Kind() == core::AstNodeKind::ParenthesizedExpression)
+            return Unwrap(
+                static_cast<const core::ParenthesizedExpression&>(expression)
+                    .Inner());
+        return expression;
+    }
+
+    NodeId BuildDestructure(const core::DestructureStatement& destructure,
+                            NodeId next, bool success) {
+        const auto* checked = _model.CheckedResultFor(destructure);
+        for (auto binding = destructure.Bindings().rbegin();
+             binding != destructure.Bindings().rend(); ++binding) {
+            const Symbol* target = _model.DestructureTarget(**binding);
+            if (!target) continue;
+            const NodeId store = AddNode({next});
+            _graph.nodes[store].checkedInitialization = checked != nullptr;
+            if (!checked || success || target == checked->error)
+                _graph.nodes[store].write = target;
+            if (_model.DeclaredSymbol(**binding)) {
+                _graph.nodes[store].reset = target;
+                _graph.symbolScopes.emplace(target, _scopes.back());
+            }
+            next = store;
+        }
+        const NodeId memoryStore = AddNode({next});
+        _graph.nodes[memoryStore].memoryDestructure = &destructure;
+        // Creation failure bypasses receiver/argument evaluation completely.
+        // Reservation is represented by the checked dispatch itself; only the
+        // success continuation evaluates and transfers prepared operands.
+        if (checked && checked->creation && !success) {
+            const NodeId action = AddNode({memoryStore});
+            _graph.nodes[action].destructure = &destructure;
+            _graph.nodes[action].asyncSuccess = false;
+            return action;
+        }
+        if (HasTry(destructure.Value())) {
+            const NodeId action = AddNode({memoryStore});
+            _graph.nodes[action].destructure = &destructure;
+            _graph.nodes[action].asyncSuccess = success;
+            const NodeId body = BuildTryAction(destructure.Value(), action);
+            return body;
+        }
+        const NodeId body = BuildExpression(destructure.Value(), memoryStore);
+        const NodeId action = AddNode({body});
+        _graph.nodes[action].destructure = &destructure;
+        _graph.nodes[action].asyncSuccess = success;
+        return action;
+    }
+
+    // Preserve correlations only while their error binding is live. A checked
+    // result is not an always-initialized tuple: merging success and failure
+    // before the check would lose both definite assignment and ownership facts.
+    // Specialization shares identical (node, live outcomes) states, including
+    // loop backedges, and leaves all ordinary CFGs unchanged.
+    void SpecializeCheckedPaths() {
+        using Outcomes = std::map<const Symbol*, bool>;
+        std::set<const Symbol*> errors;
+        for (const auto& node : _graph.nodes)
+            if (node.destructure)
+                if (const auto* checked =
+                        _model.CheckedResultFor(*node.destructure))
+                    errors.insert(checked->error);
+        if (errors.empty()) return;
+        const auto original = std::move(_graph.nodes);
+        _graph.nodes.clear();
+        std::vector<std::set<const Symbol*>> live(original.size());
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (NodeId id = 0; id < original.size(); ++id) {
+                auto next = std::set<const Symbol*>{};
+                for (auto successor : original[id].successors)
+                    next.insert(live[successor].begin(), live[successor].end());
+                const auto& node = original[id];
+                if (!node.checkedInitialization) {
+                    next.erase(node.write);
+                    next.erase(node.reset);
+                }
+                if (node.destructure)
+                    if (const auto* checked =
+                            _model.CheckedResultFor(*node.destructure))
+                        next.erase(checked->error);
+                if (node.condition && node.condition->Kind() ==
+                                          core::AstNodeKind::BinaryExpression) {
+                    const auto& binary =
+                        static_cast<const core::BinaryExpression&>(
+                            *node.condition);
+                    for (const auto* operand :
+                         {&binary.Left(), &binary.Right()}) {
+                        const auto& inner = Unwrap(*operand);
+                        if (inner.Kind() == core::AstNodeKind::NameExpression) {
+                            const auto* symbol = _model.SymbolFor(
+                                static_cast<const core::NameExpression&>(
+                                    inner));
+                            if (errors.contains(symbol)) next.insert(symbol);
+                        }
+                    }
+                }
+                if (node.read) {
+                    const auto* symbol = _model.SymbolFor(*node.read);
+                    if (errors.contains(symbol)) next.insert(symbol);
+                }
+                if (next != live[id]) {
+                    live[id] = std::move(next);
+                    changed = true;
+                }
+            }
+        }
+        using Key = std::pair<NodeId, Outcomes>;
+        std::map<Key, NodeId> ids;
+        std::vector<Key> pending;
+        auto intern = [&](NodeId id, Outcomes outcomes) {
+            std::erase_if(outcomes, [&](const auto& entry) {
+                return !live[id].contains(entry.first);
+            });
+            Key key{id, std::move(outcomes)};
+            const auto [it, inserted] = ids.emplace(key, ids.size());
+            if (inserted) {
+                pending.push_back(key);
+                _graph.nodes.push_back(original[id]);
+                _graph.nodes.back().successors.clear();
+            }
+            return it->second;
+        };
+        // Keep a unique exit even when it is unreachable.
+        _graph.exit = intern(_graph.exit, {});
+        _graph.entry = intern(_graph.entry, {});
+        for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
+            const auto [old, incoming] = pending[cursor];
+            const NodeId id = ids.at(pending[cursor]);
+            auto outcomes = incoming;
+            const auto& node = original[old];
+            if (!node.checkedInitialization) {
+                outcomes.erase(node.write);
+                outcomes.erase(node.reset);
+            }
+            if (node.destructure)
+                if (const auto* checked =
+                        _model.CheckedResultFor(*node.destructure))
+                    outcomes[checked->error] = node.asyncSuccess;
+            if (node.memoryExpression &&
+                node.memoryExpression->Kind() ==
+                    core::AstNodeKind::UnaryExpression) {
+                const auto& unary = static_cast<const core::UnaryExpression&>(
+                    *node.memoryExpression);
+                const auto& operand = Unwrap(unary.Operand());
+                if (unary.OperatorType() == TokenType::Ampersand &&
+                    operand.Kind() == core::AstNodeKind::NameExpression)
+                    outcomes.erase(_model.SymbolFor(
+                        static_cast<const core::NameExpression&>(operand)));
+            }
+            if (node.captureRead)
+                outcomes.erase(_model.CaptureSource(*node.captureRead));
+            std::optional<bool> condition;
+            if (node.condition && node.successors.size() == 2) {
+                const auto& expression = Unwrap(*node.condition);
+                if (expression.Kind() == core::AstNodeKind::BinaryExpression) {
+                    const auto& binary =
+                        static_cast<const core::BinaryExpression&>(expression);
+                    const auto op = binary.OperatorType();
+                    if (op == TokenType::Equal || op == TokenType::NotEqual ||
+                        op == TokenType::StrictEqual ||
+                        op == TokenType::StrictNotEqual) {
+                        const auto* name = &Unwrap(binary.Left());
+                        const auto* none = &Unwrap(binary.Right());
+                        if (_model.TypeOf(*name).Kind() ==
+                            SemanticTypeKind::None)
+                            std::swap(name, none);
+                        if (name->Kind() == core::AstNodeKind::NameExpression &&
+                            _model.TypeOf(*none).Kind() ==
+                                SemanticTypeKind::None) {
+                            const auto* symbol = _model.SymbolFor(
+                                static_cast<const core::NameExpression&>(
+                                    *name));
+                            if (outcomes.contains(symbol))
+                                condition = outcomes.at(symbol) ==
+                                            (op == TokenType::Equal ||
+                                             op == TokenType::StrictEqual);
+                        }
+                    }
+                }
+            }
+            for (std::size_t edge = 0; edge < node.successors.size(); ++edge) {
+                if (condition && edge != (*condition ? 0U : 1U)) continue;
+                const NodeId successor =
+                    intern(node.successors[edge], outcomes);
+                _graph.nodes[id].successors.push_back(successor);
+            }
+        }
+    }
+
     NodeId BuildBranch(const core::ConditionalBranch& branch, NodeId next,
                        NodeId alternative) {
         const NodeId body = BuildBlock(branch.Body(), next, branch.Also());
@@ -75,6 +363,61 @@ class GraphBuilder final {
     }
 
     NodeId BuildStatement(const core::Statement& statement, NodeId next) {
+        const core::Expression* expression = nullptr;
+        switch (statement.Kind()) {
+            case core::AstNodeKind::VariableDeclarationStatement:
+                expression =
+                    static_cast<const core::VariableDeclarationStatement&>(
+                        statement)
+                        .Initializer();
+                break;
+            case core::AstNodeKind::DestructureStatement:
+                expression =
+                    &static_cast<const core::DestructureStatement&>(statement)
+                         .Value();
+                break;
+            case core::AstNodeKind::ReturnStatement:
+                expression =
+                    static_cast<const core::ReturnStatement&>(statement)
+                        .Value();
+                break;
+            case core::AstNodeKind::ExpressionStatement:
+                expression =
+                    &static_cast<const core::ExpressionStatement&>(statement)
+                         .Value();
+                break;
+            default:
+                break;
+        }
+        const auto* await = expression && Unwrap(*expression).Kind() ==
+                                              core::AstNodeKind::AwaitExpression
+                                ? &static_cast<const core::AwaitExpression&>(
+                                      Unwrap(*expression))
+                                : nullptr;
+        const auto* result = await ? _model.AwaitResultFor(*await) : nullptr;
+        if (!result) return BuildStatementBody(statement, next);
+        const NodeId success = BuildStatementBody(statement, next);
+        _graph.nodes[success].awaitOutcome = await;
+        NodeId failure;
+        const auto failureStart = _graph.nodes.size();
+        if (result->forwardsFailure) {
+            const NodeId exit = AddNode({});
+            _graph.nodes[exit].failureExit = await;
+            failure = BuildEvaluation(*expression, exit);
+        } else {
+            // Void completion constructs only its error binding on either
+            // outcome. There is no success-only value and no dummy void slot.
+            failure = BuildStatementBody(statement, next);
+        }
+        _graph.nodes[failure].awaitOutcome = await;
+        for (NodeId id = failureStart; id < _graph.nodes.size(); ++id)
+            _graph.nodes[id].asyncSuccess = false;
+        const NodeId dispatch = AddNode({success, failure});
+        _graph.nodes[dispatch].awaitDispatch = await;
+        return dispatch;
+    }
+
+    NodeId BuildStatementBody(const core::Statement& statement, NodeId next) {
         switch (statement.Kind()) {
             case core::AstNodeKind::RangeStatement:
                 return BuildBlock(
@@ -97,6 +440,12 @@ class GraphBuilder final {
                 NodeId entry = store;
                 if (declaration.Initializer() != nullptr) {
                     _graph.nodes[store].write = symbol;
+                    if (HasTry(*declaration.Initializer())) {
+                        const NodeId action = AddNode({store});
+                        _graph.nodes[action].declaration = &declaration;
+                        return BuildTryAction(*declaration.Initializer(),
+                                              action);
+                    }
                     entry = BuildExpression(*declaration.Initializer(), store);
                 }
                 const NodeId action = AddNode({entry});
@@ -106,25 +455,16 @@ class GraphBuilder final {
             case core::AstNodeKind::DestructureStatement: {
                 const auto& destructure =
                     static_cast<const core::DestructureStatement&>(statement);
-                for (auto binding = destructure.Bindings().rbegin();
-                     binding != destructure.Bindings().rend(); ++binding) {
-                    const Symbol* target = _model.DestructureTarget(**binding);
-                    if (target == nullptr) continue;
-                    const NodeId store = AddNode({next});
-                    _graph.nodes[store].write = target;
-                    if (_model.DeclaredSymbol(**binding) != nullptr) {
-                        _graph.nodes[store].reset = target;
-                        _graph.symbolScopes.emplace(target, _scopes.back());
-                    }
-                    next = store;
+                if (_model.CheckedResultFor(destructure)) {
+                    const NodeId success =
+                        BuildDestructure(destructure, next, true);
+                    const NodeId failure =
+                        BuildDestructure(destructure, next, false);
+                    const NodeId dispatch = AddNode({success, failure});
+                    _graph.nodes[dispatch].checkedDispatch = &destructure;
+                    return dispatch;
                 }
-                const NodeId memoryStore = AddNode({next});
-                _graph.nodes[memoryStore].memoryDestructure = &destructure;
-                const NodeId body =
-                    BuildExpression(destructure.Value(), memoryStore);
-                const NodeId action = AddNode({body});
-                _graph.nodes[action].destructure = &destructure;
-                return action;
+                return BuildDestructure(destructure, next, true);
             }
             case core::AstNodeKind::DeferStatement: {
                 const auto& deferred =
@@ -137,6 +477,11 @@ class GraphBuilder final {
                 }
                 const NodeId registration = AddNode({next});
                 _graph.nodes[registration].memoryDefer = &deferred;
+                if (HasTry(deferred.Call())) {
+                    const NodeId action = AddNode({registration});
+                    _graph.nodes[action].deferRegistration = &deferred;
+                    return BuildTryAction(deferred.Call(), action, true);
+                }
                 const NodeId body =
                     BuildExpressionBody(deferred.Call(), registration);
                 const NodeId action = AddNode({body});
@@ -156,6 +501,7 @@ class GraphBuilder final {
                     static_cast<const core::ReturnStatement&>(statement);
                 const NodeId exit = AddNode({});
                 _graph.nodes[exit].memoryReturn = &result;
+                _graph.nodes[exit].transfer = &statement;
                 return result.Value() == nullptr
                            ? exit
                            : BuildEvaluation(*result.Value(), exit, &result);
@@ -192,15 +538,20 @@ class GraphBuilder final {
                 return header;
             }
             case core::AstNodeKind::ProceedStatement:
-                return AddNode(_loops.empty()
-                                   ? std::vector<NodeId>{}
-                                   : std::vector<NodeId>{_loops.back().first});
-            case core::AstNodeKind::BreakStatement:
-                return AddNode(_loops.empty()
-                                   ? std::vector<NodeId>{}
-                                   : std::vector<NodeId>{_loops.back().second});
+            case core::AstNodeKind::BreakStatement: {
+                const bool proceed =
+                    statement.Kind() == core::AstNodeKind::ProceedStatement;
+                const NodeId transfer = AddNode(
+                    _loops.empty()
+                        ? std::vector<NodeId>{}
+                        : std::vector<NodeId>{proceed ? _loops.back().first
+                                                      : _loops.back().second});
+                _graph.nodes[transfer].transfer = &statement;
+                return transfer;
+            }
             case core::AstNodeKind::JumpToStatement: {
                 const NodeId jump = AddNode({});
+                _graph.nodes[jump].transfer = &statement;
                 _jumps.emplace_back(
                     jump, static_cast<const core::JumpToStatement&>(statement)
                               .Position());
@@ -260,6 +611,12 @@ class GraphBuilder final {
     NodeId BuildEvaluation(
         const core::Expression& expression, NodeId next,
         const core::ReturnStatement* borrowReturn = nullptr) {
+        if (HasTry(expression)) {
+            const NodeId action = AddNode({next});
+            _graph.nodes[action].evaluation = &expression;
+            _graph.nodes[action].borrowReturn = borrowReturn;
+            return BuildTryAction(expression, action);
+        }
         const NodeId body = BuildExpression(expression, next);
         const NodeId action = AddNode({body});
         _graph.nodes[action].evaluation = &expression;
@@ -276,6 +633,34 @@ class GraphBuilder final {
     NodeId BuildExpressionBody(const core::Expression& expression,
                                NodeId next) {
         switch (expression.Kind()) {
+            case core::AstNodeKind::TryExpression: {
+                const auto& attempt =
+                    static_cast<const core::TryExpression&>(expression);
+                const NodeId failure = AddNode({});
+                _graph.nodes[failure].abandonedAllocations =
+                    _initializingAllocations;
+                _graph.nodes[failure].propagationReturn = &attempt;
+                _graph.nodes[failure].evaluation = _tryEvaluation;
+                const NodeId failureEntry =
+                    attempt.PeekBody() == nullptr
+                        ? failure
+                        : BuildPeekBlock(attempt, failure);
+                const NodeId dispatch = AddNode({next, failureEntry});
+                _graph.nodes[dispatch].propagationDispatch = &attempt;
+                return BuildExpression(attempt.Operand(), dispatch);
+            }
+            case core::AstNodeKind::AwaitExpression:
+                return BuildExpression(
+                    static_cast<const core::AwaitExpression&>(expression)
+                        .Operand(),
+                    next);
+            case core::AstNodeKind::SpawnExpression: {
+                const auto& spawn =
+                    static_cast<const core::SpawnExpression&>(expression);
+                if (const Symbol* task = _model.TaskFor(spawn))
+                    _graph.symbolScopes.emplace(task, _scopes.back());
+                return BuildExpression(spawn.Operand(), next);
+            }
             case core::AstNodeKind::AnonymousFunctionExpression: {
                 const auto& function =
                     static_cast<const core::AnonymousFunctionExpression&>(
@@ -449,8 +834,7 @@ class GraphBuilder final {
                     callee && callee->Kind() == SymbolKind::Function
                         ? static_cast<const FunctionSymbol*>(callee)
                         : nullptr;
-                if (function &&
-                    function->BuiltIn() == BuiltInFunction::Crash)
+                if (function && function->BuiltIn() == BuiltInFunction::Crash)
                     next = AddNode({});
                 const bool allocation =
                     function &&
@@ -466,9 +850,13 @@ class GraphBuilder final {
                     _graph.nodes[next].allocation = &call;
                 }
                 const auto arguments = _model.ArgumentsFor(call);
+                if (allocation && call.TypeArgument() && !dynamic)
+                    _initializingAllocations.push_back(&call);
                 for (auto argument = arguments.rbegin();
                      argument != arguments.rend(); ++argument)
                     next = BuildExpression(**argument, next);
+                if (allocation && call.TypeArgument() && !dynamic)
+                    _initializingAllocations.pop_back();
                 if (allocation && call.TypeArgument() && !dynamic) {
                     next = call.IsCrashable() ? AddNode({next})
                                               : AddNode({next, failure});
@@ -500,6 +888,8 @@ class GraphBuilder final {
 
     const SemanticModel& _model;
     ControlFlowGraph _graph;
+    std::vector<const core::CallExpression*> _initializingAllocations;
+    const core::Expression* _tryEvaluation = nullptr;
     std::vector<const core::BlockStatement*> _scopes;
     std::unordered_map<std::string, NodeId> _positions;
     std::vector<std::pair<NodeId, std::string>> _jumps;

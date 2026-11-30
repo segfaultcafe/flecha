@@ -1,0 +1,38 @@
+module record_allocation_failure;
+
+@imports
+    :: lib::std::io::buffered
+    :: lib::std::io::stream;
+
+i32 main() {
+    bool delivered = false;
+    reader := stream::Reader::init(
+        [&delivered](destination) => {
+            if delivered {
+                return (none, none);
+            }
+            delivered = true;
+            destination[0] = 42;
+            return (1, none);
+        }
+    );
+
+    value, createError := buffered::BufferedReader::withCapacity(&reader, 2);
+    if createError != none {
+        return 1;
+    }
+
+    [1]u8 delimiter = [0];
+    partial, terminated, readError := value.readUntil(delimiter[:], 2);
+    if readError != AllocationError.OutOfMemory or terminated or
+        partial.len() != 0 {
+        return 2;
+    }
+
+    [1]u8 retry = none;
+    count, retryError := value.read(retry[:]);
+    if retryError != none or count != 1 or retry[0] != 42 {
+        return 3;
+    }
+    return 42;
+}

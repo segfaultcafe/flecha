@@ -284,6 +284,22 @@ class Dumper final {
                 _stream << ")";
                 break;
             }
+            case BoundNodeKind::TryExpression: {
+                const auto& attempt =
+                    static_cast<const BoundTryExpression&>(expression);
+                _stream << "(try ";
+                WriteExpression(attempt.Operand());
+                if (attempt.PeekBody() != nullptr) {
+                    _stream << " peek";
+                    if (attempt.PeekVariable() != nullptr)
+                        _stream << " " << attempt.PeekVariable()->Name() << ": "
+                                << attempt.PeekVariable()->Type().Name();
+                    _stream << " ";
+                    WriteBlock(*attempt.PeekBody());
+                }
+                _stream << ")";
+                break;
+            }
             case BoundNodeKind::TupleExpression: {
                 const auto& tuple =
                     static_cast<const BoundTupleExpression&>(expression);
@@ -549,6 +565,22 @@ class Dumper final {
                 _stream << ")";
                 break;
             }
+            case BoundNodeKind::InterfaceCallExpression: {
+                const auto& call =
+                    static_cast<const BoundInterfaceCallExpression&>(
+                        expression);
+                _stream << "(call_interface "
+                        << call.Contract().declaredBy->displayName
+                        << "::" << call.Contract().key.name << " ";
+                WriteExpression(call.Receiver());
+                for (const std::unique_ptr<BoundExpression>& argument :
+                     call.Arguments()) {
+                    _stream << " ";
+                    WriteExpression(*argument);
+                }
+                _stream << ")";
+                break;
+            }
             case BoundNodeKind::IndirectCallExpression: {
                 const auto& call =
                     static_cast<const BoundIndirectCallExpression&>(expression);
@@ -587,6 +619,24 @@ class Dumper final {
                      operation.Arguments()) {
                     _stream << " ";
                     WriteExpression(*argument);
+                }
+                _stream << ")";
+                break;
+            }
+            case BoundNodeKind::OwnedSliceOperationExpression: {
+                const auto& operation =
+                    static_cast<const BoundOwnedSliceOperationExpression&>(
+                        expression);
+                const char* name = "capacity";
+                if (operation.Operation() == OwnedSliceOperation::Clear)
+                    name = "clear";
+                else if (operation.Operation() == OwnedSliceOperation::Append)
+                    name = "append";
+                _stream << "(own_slice." << name << " ";
+                WriteExpression(operation.Receiver());
+                if (operation.Value() != nullptr) {
+                    _stream << " ";
+                    WriteExpression(*operation.Value());
                 }
                 _stream << ")";
                 break;

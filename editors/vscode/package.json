@@ -1,16 +1,16 @@
 {
   "name": "flecha-language",
   "displayName": "Flecha Language Support",
-  "description": "Syntax highlighting and editing support for Flecha source files.",
-  "version": "0.3.3",
+  "description": "Syntax highlighting, compiler diagnostics, and semantic editing support for Flecha source files.",
+  "version": "0.4.0",
   "publisher": "flecha",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/alexbsec/flecha.git"
+    "url": "https://github.com/segfaultcafe/flecha.git"
   },
-  "homepage": "https://github.com/alexbsec/flecha",
-  "bugs": "https://github.com/alexbsec/flecha/issues",
+  "homepage": "https://github.com/segfaultcafe/flecha",
+  "bugs": "https://github.com/segfaultcafe/flecha/issues",
   "engines": {
     "vscode": "^1.85.0"
   },
@@ -30,7 +30,8 @@
   },
   "scripts": {
     "compile": "esbuild extension.js --bundle --platform=node --format=cjs --external:vscode --outfile=dist/extension.js",
-    "package": "npm run compile && vsce package --no-dependencies"
+    "test": "node --test tests/*.test.js",
+    "package": "npm test && npm run compile && vsce package --no-dependencies"
   },
   "categories": [
     "Programming Languages"
@@ -53,57 +54,12 @@
       {
         "language": "flecha",
         "scopeName": "source.flecha",
-        "path": "./syntaxes/flecha.tmLanguage.json"
+        "path": "./syntaxes/flecha.tmLanguage.json",
+        "embeddedLanguages": {
+          "meta.embedded.block.c": "c"
+        }
       }
     ],
-    "configurationDefaults": {
-      "editor.tokenColorCustomizations": {
-        "textMateRules": [
-          {
-            "scope": "keyword.other.test.flecha",
-            "settings": {
-              "foreground": "#FFD700"
-            }
-          },
-          {
-            "scope": "storage.type.function.flecha",
-            "settings": {
-              "foreground": "#569CD6"
-            }
-          },
-          {
-            "scope": "support.function.crash.flecha",
-            "settings": {
-              "foreground": "#87CEFA"
-            }
-          },
-          {
-            "scope": "support.type.typeset.builtin.flecha",
-            "settings": {
-              "foreground": "#87CEFA"
-            }
-          },
-          {
-            "scope": "constant.numeric.integer.bound.flecha",
-            "settings": {
-              "foreground": "#C49A00"
-            }
-          },
-          {
-            "scope": "constant.numeric.float.property.flecha",
-            "settings": {
-              "foreground": "#C49A00"
-            }
-          },
-          {
-            "scope": "keyword.operator.crashable.flecha",
-            "settings": {
-              "foreground": "#FF8C00"
-            }
-          }
-        ]
-      }
-    },
     "commands": [
       {
         "command": "flecha.restartLanguageServer",
@@ -116,15 +72,15 @@
       "properties": {
         "flecha.server.path": {
           "type": "string",
-          "default": "flecha-lsp",
+          "default": "",
           "scope": "machine",
-          "description": "Path to the Flecha language server executable."
+          "description": "Path to the Flecha language server executable. Empty uses the matching release bundle, then PATH."
         },
         "flecha.compiler.path": {
           "type": "string",
-          "default": "flecha",
+          "default": "",
           "scope": "machine",
-          "description": "Path to the Flecha compiler used by the language server."
+          "description": "Path to the Flecha compiler used by the language server. Empty uses the matching release bundle, then PATH."
         },
         "flecha.trace.server": {
           "type": "string",
