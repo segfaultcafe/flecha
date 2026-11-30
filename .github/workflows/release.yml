@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   validate-release:
@@ -233,54 +235,8 @@ jobs:
           "-DEXECUTABLE_SUFFIX=${{ matrix.suffix }}"
           -P cmake/release_smoke.cmake
 
-      - name: Sign Windows executables
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          WINDOWS_CODESIGN_PFX_BASE64: ${{ secrets.WINDOWS_CODESIGN_PFX_BASE64 }}
-          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
-        run: |
-          if (!$env:WINDOWS_CODESIGN_PFX_BASE64 -or !$env:WINDOWS_CODESIGN_PASSWORD) {
-            throw 'Configure WINDOWS_CODESIGN_PFX_BASE64 and WINDOWS_CODESIGN_PASSWORD before publishing a release'
-          }
-          $certificate = Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx'
-          [IO.File]::WriteAllBytes(
-            $certificate,
-            [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_BASE64)
-          )
-          $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
-            -Filter signtool.exe -Recurse |
-            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
-          if (!$signTool) { throw 'signtool.exe was not found' }
-          foreach ($binary in @('flecha.exe', 'longbow.exe', 'flecha-lsp.exe')) {
-            & $signTool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
-              /f $certificate /p $env:WINDOWS_CODESIGN_PASSWORD "build\$binary"
-            if ($LASTEXITCODE -ne 0) { throw "Failed to sign $binary" }
-          }
-
       - name: Build release archives
         run: cmake --build build --target package
-
-      - name: Sign Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        env:
-          WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
-        run: |
-          $certificate = Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx'
-          $signTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' `
-            -Filter signtool.exe -Recurse |
-            Sort-Object FullName | Select-Object -Last 1 -ExpandProperty FullName
-          $installers = @(Get-ChildItem build\flecha-*-windows-x86_64.exe)
-          if ($installers.Count -ne 1) { throw "Expected one installer, found $($installers.Count)" }
-          & $signTool sign /fd SHA256 /td SHA256 /tr http://timestamp.digicert.com `
-            /f $certificate /p $env:WINDOWS_CODESIGN_PASSWORD $installers[0].FullName
-          if ($LASTEXITCODE -ne 0) { throw 'Failed to sign Windows installer' }
-
-      - name: Remove Windows signing certificate
-        if: always() && runner.os == 'Windows'
-        shell: pwsh
-        run: Remove-Item (Join-Path $env:RUNNER_TEMP 'flecha-release-signing.pfx') -Force -ErrorAction SilentlyContinue
 
       - name: Verify installed layout
         shell: bash
@@ -606,9 +562,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Upload release assets
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Assemble release assets
         run: |
           cp packaging/install.sh packaging/install.ps1 release-assets/
           cat release-assets/*.sha256 > release-assets/SHA256SUMS
@@ -630,9 +584,28 @@ jobs:
               --format=gnutar \
               distribution-metadata
           )
-          cmake -E sha256sum \
-            "release-assets/flecha-distribution-metadata-$version.tar.gz" \
-            >> release-assets/SHA256SUMS
+          (
+            cd release-assets
+            cmake -E sha256sum \
+              "flecha-distribution-metadata-$version.tar.gz" \
+              >> SHA256SUMS
+            sort -u -o SHA256SUMS SHA256SUMS
+          )
+
+      - name: Attest release assets from final checksums
+        uses: actions/attest@v4
+        with:
+          subject-checksums: release-assets/SHA256SUMS
+
+      - name: Attest the checksum manifest
+        uses: actions/attest@v4
+        with:
+          subject-path: release-assets/SHA256SUMS
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
           gh release upload \
             "${{ github.event.release.tag_name }}" \
             release-assets/*.tar.gz \

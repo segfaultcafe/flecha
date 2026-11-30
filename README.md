@@ -80,14 +80,24 @@ installation, migration, and release qualification.
 
 ### Install Flecha 0.4.0
 
-The signed Windows installer and Debian package install `flecha`, `longbow`,
-and `flecha-lsp` together. Download them from the
+The Windows installer and Debian package install `flecha`, `longbow`, and
+`flecha-lsp` together. Download them from the
 [Flecha 0.4.0 release](https://github.com/segfaultcafe/flecha/releases/tag/v0.4.0)
-and verify `SHA256SUMS` before installation:
+and verify `SHA256SUMS` or the GitHub build-provenance attestation before
+installation:
 
 ```text
 flecha-0.4.0-windows-x86_64.exe
 flecha-0.4.0-linux-x86_64.deb
+```
+
+Flecha 0.4.0 Windows artifacts are not Authenticode-signed, so Windows
+SmartScreen may display an unrecognized-app warning. Verify a downloaded asset
+with GitHub CLI before running it:
+
+```sh
+gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+  --repo segfaultcafe/flecha
 ```
 
 Linux and macOS can use the checksum-verifying fallback installer:

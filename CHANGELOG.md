@@ -19,6 +19,10 @@ supported targets, and known limitations.
 
 ### Changed
 
+- Windows v0.4.0 executables and the NSIS installer are published without
+  Authenticode signatures. Every final release asset retains SHA-256 checksums
+  and gains identity-bound GitHub build-provenance attestations so downloads
+  can be verified without storing a signing private key in CI.
 - Reserved `Array::push` exposes its checked store to optimized callers while
   retaining fallible growth as a cold path; slice construction and append now
   reserve once and initialize their destination range directly.

@@ -3,7 +3,8 @@
 Flecha 0.4 distributes one qualified toolchain bundle per supported platform.
 Every bundle contains `flecha`, `longbow`, `flecha-lsp`, the runtime, the
 standard library, and editor integration. Package-manager recipes consume those
-same release artifacts instead of rebuilding an unqualified variant.
+same release artifacts instead of rebuilding an unqualified variant. Published
+assets have SHA-256 checksums and GitHub build-provenance attestations.
 
 ## Release artifacts
 
@@ -12,7 +13,7 @@ The release workflow produces and clean-installs:
 | Platform | Portable bundle | Native package |
 |---|---|---|
 | Linux x86-64 | `.tar.gz`, `.zip` | `.deb` installed under `/opt/flecha` |
-| Windows x86-64 | `.tar.gz`, `.zip` | signed NSIS `.exe` |
+| Windows x86-64 | `.tar.gz`, `.zip` | unsigned NSIS `.exe` |
 | macOS Intel | `.tar.gz`, `.zip` | Homebrew formula generated from the archive |
 | macOS Apple silicon | `.tar.gz`, `.zip` | Homebrew formula generated from the archive |
 
@@ -20,14 +21,26 @@ The Debian and Windows packages are tested after installation in the same clean
 consumer jobs that exercise the portable archives. Publication stops if the
 compiler, language server, bundled runtime, or native smoke test fails.
 
-Windows release publication requires these GitHub Actions secrets:
+Flecha 0.4.0 intentionally publishes the Windows executables and installer
+without Authenticode signatures. Windows Defender SmartScreen can therefore
+show an unrecognized-app warning, and managed Windows installations may refuse
+to run them. A self-signed certificate would not improve public trust, so the
+release does not use one. Verify the checksum and GitHub attestation before
+running a downloaded Windows artifact. Trusted Windows signing can be added to
+a later release without changing the bundle or installer layout.
 
-- `WINDOWS_CODESIGN_PFX_BASE64`: the base64-encoded code-signing certificate;
-- `WINDOWS_CODESIGN_PASSWORD`: the certificate password.
+From the directory containing a downloaded release asset, verify its build
+provenance with GitHub CLI:
 
-The release job signs the three executables before packaging and timestamps and
-signs the NSIS installer afterward. A release cannot publish an unsigned
-Windows installer.
+```sh
+gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+  --repo segfaultcafe/flecha
+```
+
+The same command accepts the portable archives, native packages, VSIX,
+installer scripts, distribution metadata, and `SHA256SUMS`. Attestations are
+identity-bound provenance records; `SHA256SUMS` remains the portable integrity
+check used by the fallback installers and package-manager recipes.
 
 ## Fallback installers
 
@@ -120,7 +133,8 @@ policy are approved.
    release-note, version, or qualification fixes there.
 3. Run `make test-full`, sanitizers, stress/hardening campaigns, and all package
    qualification jobs.
-4. Configure and test Windows and APT signing credentials.
+4. Verify checksum and GitHub-attestation publication, and configure the APT
+   repository signing key.
 5. Decide VS Marketplace and Open VSX promotion policy.
 6. Fast-forward the canonical `release` branch to the qualified preparation
    commit, tag that exact commit `v0.4.0`, and publish the GitHub Release. The
