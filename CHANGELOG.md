@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.4.0 - 2026-11-29
+## 0.4.0 - 2026-11-30
 
 Flecha 0.4.0 adds typed behavior derivation, signature-only interfaces,
 scoped single-threaded async execution, a bundled language server, broader
