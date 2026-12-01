@@ -121,10 +121,26 @@ secret key. Publish the resulting directory atomically, export the public key as
 `flecha.gpg`, and verify installation from a machine that has never used the
 repository.
 
-Marketplace and Open VSX publication are a separate promotion decision. The
-release continues to attach the verified VSIX, but it does not publish to either
-marketplace until the publisher identities, tokens, listing text, and rollback
-policy are approved.
+Visual Studio Marketplace publication promotes the already-qualified VSIX from
+the GitHub Release; it does not rebuild the extension. Configure a Marketplace
+publisher whose identifier matches `publisher: flecha` in
+`editors/vscode/package.json`, then create a Trusted Publishing policy with
+these exact values:
+
+- repository owner: `segfaultcafe`;
+- repository: `flecha`;
+- workflow: `publish-vscode.yml`; and
+- environment: empty.
+
+After the release workflow has uploaded and attested the VSIX, run **Publish VS
+Code Marketplace extension** with the matching release tag. The workflow checks
+the release version, checksum, and GitHub attestation before exchanging its
+short-lived GitHub OIDC identity and publishing `flecha.flecha-language`.
+No Marketplace PAT is stored.
+
+Open VSX remains a separate promotion. It requires the `flecha` namespace, an
+Eclipse publisher agreement, and an Open VSX publishing identity before the same
+qualified VSIX can be uploaded for VSCodium-compatible registries.
 
 ## Release order
 

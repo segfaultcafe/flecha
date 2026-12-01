@@ -1,0 +1,92 @@
+name: Publish VS Code Marketplace extension
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published Flecha release tag to promote
+        required: true
+        default: v0.4.0
+        type: string
+
+permissions: {}
+
+jobs:
+  publish:
+    name: Publish qualified VSIX
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: read
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Require a matching published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must use the form vX.Y.Z" >&2
+            exit 1
+          fi
+          is_draft="$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)"
+          if [[ "$is_draft" != false ]]; then
+            echo "$RELEASE_TAG is not a published release" >&2
+            exit 1
+          fi
+          version="${RELEASE_TAG#v}"
+          manifest_version="$(node -p "require('./editors/vscode/package.json').version")"
+          if [[ "$manifest_version" != "$version" ]]; then
+            echo "VSIX version $manifest_version does not match release $version" >&2
+            exit 1
+          fi
+
+      - name: Download the qualified release VSIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p marketplace-package
+          gh release download "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --pattern 'flecha-language-*.vsix' \
+            --pattern SHA256SUMS \
+            --dir marketplace-package
+
+      - name: Verify checksum and GitHub attestation
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          vsix="flecha-language-$version.vsix"
+          cd marketplace-package
+          grep "  $vsix\$" SHA256SUMS > VSIXSUMS
+          sha256sum --check VSIXSUMS
+          gh attestation verify "$vsix" --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Install the pinned Marketplace publisher
+        run: npm ci --prefix editors/vscode --ignore-scripts
+
+      - name: Publish to Visual Studio Marketplace
+        working-directory: editors/vscode
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          npx --no-install vsce publish \
+            --oidc \
+            --packagePath "$GITHUB_WORKSPACE/marketplace-package/flecha-language-$version.vsix" \
+            --skip-duplicate
