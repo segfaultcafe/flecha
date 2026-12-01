@@ -7,7 +7,7 @@ i32 main() {
         total = total + value;
     }
 
-    stdout("Flecha v0.3: ");
+    stdout("Flecha v0.4: ");
     stdoutln(total);
     return 0;
 }
