@@ -31,6 +31,14 @@ std::string EffectName(std::string_view name, bool crashable) {
     return std::string(name) + (crashable ? "!" : "");
 }
 
+std::string DiagnosticName(std::string_view name) {
+    if (!name.starts_with("$m")) return std::string(name);
+    const std::size_t moduleSeparator = name.find('$', 2);
+    return moduleSeparator == std::string_view::npos
+               ? std::string(name)
+               : std::string(name.substr(moduleSeparator + 1));
+}
+
 std::string TypeMismatch(SemanticType expected, SemanticType actual) {
     return "expected '" + std::string(expected.Name()) + "', found '" +
            std::string(actual.Name()) + "'";
@@ -1236,7 +1244,7 @@ const Symbol* SemanticAnalyzer::AddSymbol(std::unique_ptr<Symbol> symbol,
         } else if (duplicate) {
             Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
                    result->DeclarationRange(),
-                   "duplicate overload of '" + localName +
+                   "duplicate overload of '" + DiagnosticName(localName) +
                        "' with the same parameter types");
         } else {
             declared =
@@ -1263,9 +1271,10 @@ const Symbol* SemanticAnalyzer::AddSymbol(std::unique_ptr<Symbol> symbol,
                         [](const Symbol* item) {
                             return item->Kind() != SymbolKind::Function;
                         }))
-            Report(diagnostics::DiagnosticCode::DuplicateDeclaration,
-                   result->DeclarationRange(),
-                   "duplicate declaration of '" + localName + "'");
+            Report(
+                diagnostics::DiagnosticCode::DuplicateDeclaration,
+                result->DeclarationRange(),
+                "duplicate declaration of '" + DiagnosticName(localName) + "'");
         return nullptr;
     }
     return result;
