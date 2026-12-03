@@ -11,7 +11,7 @@ Linux, Windows, and macOS. See the [compiler guide](compiler.md) for the
 development-version format.
 
 Flecha compatibility ranges use the base release of Git-derived toolchain
-builds: `0.3.2-122-g0a00eaf` satisfies `>=0.3.0, <0.4.0` as `0.3.2` does.
+builds: `0.4.0-dev-gc6a994fc36b9` satisfies `>=0.4.0, <0.5.0` as `0.4.0` does.
 This also applies to dirty builds and the `-dev-g<commit>` fallback format.
 Package dependency versions retain normal SemVer prerelease matching rules.
 
@@ -108,7 +108,7 @@ requirement. Longbow stores `*` in the manifest, selects the newest active
 non-prerelease version during resolution, and records the exact version and
 checksum in `longbow.lock`.
 
-Since Flecha 0.2.1, test discovery reads module declarations rather than file
+Test discovery reads module declarations rather than file
 suffixes. Several arbitrarily named files may contribute to one logical test
 module. Longbow invokes every such source file, while each compiler invocation
 loads the complete logical module and runs only the tests declared in its entry
@@ -174,13 +174,13 @@ managed installations. Cache entries contain a completion marker and are
 rehash-verified before reuse; incomplete or corrupt entries are rejected. The
 cache is disposable and contains no authoritative project state.
 
-The v0.3 release qualifies this contract with a checked transitive community
+Release qualification covers this contract with a checked transitive community
 package lock. Every relocated release bundle downloads the immutable public
 archives into an empty cache, preserves the lock byte-for-byte, and then
 rebuilds with registry access forced offline. The fixture packages are yanked,
 so only the existing lock may select them; a new unlocked resolution is
 rejected. See the
-[public-registry qualification fixture](package_ecosystem.md#v03-public-registry-qualification-fixture)
+[public-registry qualification fixture](package_ecosystem.md#public-registry-qualification-fixture)
 for identities and lifecycle rules.
 
 A runnable multi-module example is in `examples/modules`. From that directory,
