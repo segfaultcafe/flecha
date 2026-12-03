@@ -1,6 +1,6 @@
 # Flecha package ecosystem
 
-Flecha 0.3.0 distributes independently versioned libraries as source packages.
+Flecha distributes independently versioned libraries as source packages.
 Longbow resolves, downloads, verifies, caches, and publishes those packages.
 The Flecha compiler consumes a resolved package graph and never performs
 network access.
@@ -86,7 +86,7 @@ name = "json"
 registry = "flecha/json"
 version = "1.2.0"
 kind = "library"
-flecha = ">=0.3.0, <0.4.0"
+flecha = ">=0.4.0, <0.5.0"
 ```
 
 The registry may mirror standard-library sources for browsing and archival
@@ -95,7 +95,7 @@ that mirror.
 
 ## Dependency sources
 
-Longbow supports three dependency sources in 0.3.0:
+Longbow supports three dependency sources:
 
 ```toml
 [dependencies]
@@ -133,7 +133,7 @@ The compiler resolves `lib::<alias>` through the map belonging to the source
 identity of the importing unit. It must not flatten aliases across the graph.
 `root` continues to resolve inside the importing package's own source root.
 
-The 0.3 resolver selects one exact version of each canonical owner/package
+The resolver selects one exact version of each canonical owner/package
 identity for the complete graph. Conflicting requirements are diagnosed rather
 than resolved as parallel versions. Node identity and the versioned graph
 schema must not assume a global alias map, leaving parallel-version resolution
@@ -165,7 +165,7 @@ Schema 1 is JSON:
       "version": "1.2.3",
       "source": "/verified/cache/source",
       "checksum": "sha256:...",
-      "flecha": ">=0.3.0, <0.4.0",
+      "flecha": ">=0.4.0, <0.5.0",
       "dependencies": {}
     },
     {
@@ -244,12 +244,12 @@ below `src`, `README.md`, and root `LICENSE*` documents. Traversal, symbolic
 links, case collisions, excessive sizes, trailing data, native inputs, and
 other file types are rejected.
 
-Public packages are pure Flecha source in 0.3.0. Precompiled objects, native
+Public packages are pure Flecha source. Precompiled objects, native
 archives, build scripts, and target-specific package payloads require separate
 ABI, security, licensing, and reproducibility designs and are not accepted by
 the first registry.
 
-### v0.3 public-registry qualification fixture
+### Public-registry qualification fixture
 
 The release gate uses two immutable packages in the dedicated
 `segfaultcafe/e2e-community-*` fixture namespace:
@@ -356,5 +356,5 @@ a short-lived package-scoped credential. That does not change package identity,
 archive immutability, or checksum verification.
 
 Private registries, private packages, registry federation, mirrors, native
-package artifacts, and precompiled Flecha packages are outside the 0.3.0
-contract.
+package artifacts, and precompiled Flecha packages are outside the current
+source-package contract.
