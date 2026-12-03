@@ -47,7 +47,7 @@ if(NOT runResult EQUAL 0)
 endif()
 
 string(REPLACE "\r\n" "\n" runOutput "${runOutput}")
-set(expectedOutput "Flecha v0.3: 42\n")
+set(expectedOutput "Flecha v0.4: 42\n")
 if(NOT runOutput STREQUAL expectedOutput)
     message(FATAL_ERROR
         "documented example output mismatch:\n"

@@ -1,7 +1,7 @@
 module main;
 
 // This is deliberately exhaustive. It is the executable package-layout check
-// for every public standard-library module documented for Flecha 0.3.
+// for every public standard-library module documented for Flecha 0.4.
 @imports
     :: lib::std::bytes::buffer
     :: lib::std::bytes::sequence
