@@ -29,8 +29,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: editors/vscode/package-lock.json
 
       - name: Require a matching published release
         env:
@@ -78,15 +76,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-      - name: Install the pinned Marketplace publisher
-        run: npm ci --prefix editors/vscode --ignore-scripts
-
       - name: Publish to Visual Studio Marketplace
-        working-directory: editors/vscode
         shell: bash
         run: |
           version="${RELEASE_TAG#v}"
-          npx --no-install vsce publish \
+          npm exec --yes --package=@vscode/vsce@4.1.0 -- \
+            vsce publish \
             --oidc \
             --packagePath "$GITHUB_WORKSPACE/marketplace-package/flecha-language-$version.vsix" \
             --skip-duplicate
