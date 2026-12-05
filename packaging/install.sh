@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-VERSION="0.4.0"
+VERSION="0.4.1"
 REPOSITORY="segfaultcafe/flecha"
 INSTALL_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/flecha"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
@@ -13,7 +13,7 @@ usage() {
 Install the Flecha compiler, Longbow, and flecha-lsp from a GitHub release.
 
 Usage: install.sh [options]
-  --version X.Y.Z       Release to install (default: 0.4.0)
+  --version X.Y.Z       Release to install (default: 0.4.1)
   --install-root PATH   Versioned installation root
   --bin-dir PATH        Directory for command symlinks
   --archive PATH        Install a local release archive
