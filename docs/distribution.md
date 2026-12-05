@@ -121,25 +121,41 @@ secret key. Publish the resulting directory atomically, export the public key as
 `flecha.gpg`, and verify installation from a machine that has never used the
 repository.
 
-Marketplace and Open VSX publication are a separate promotion decision. The
-release continues to attach the verified VSIX, but it does not publish to either
-marketplace until the publisher identities, tokens, listing text, and rollback
-policy are approved.
+Visual Studio Marketplace publication promotes the already-qualified VSIX from
+the GitHub Release; it does not rebuild the extension. Configure a Marketplace
+publisher whose identifier matches `publisher: flecha` in
+`editors/vscode/package.json`, then create a Trusted Publishing policy with
+these exact values:
 
-## Release order
+- repository owner: `segfaultcafe`;
+- repository: `flecha`;
+- workflow: `publish-vscode.yml`; and
+- environment: empty.
 
-1. Merge the remaining 0.4 implementation and documentation work.
-2. Cut `pre/release-0.4.0` from the qualified `master` head and make only
-   release-note, version, or qualification fixes there.
-3. Run `make test-full`, sanitizers, stress/hardening campaigns, and all package
-   qualification jobs.
-4. Verify checksum and GitHub-attestation publication, and configure the APT
-   repository signing key.
-5. Decide VS Marketplace and Open VSX promotion policy.
-6. Fast-forward the canonical `release` branch to the qualified preparation
-   commit, tag that exact commit `v0.4.0`, and publish the GitHub Release. The
-   workflow rejects a tag that does not equal `origin/release`.
-7. Promote the exact qualified hashes to Homebrew, WinGet, MSYS2, APT, and AUR.
+After the release workflow has uploaded and attested the VSIX, run **Publish VS
+Code Marketplace extension** with the matching release tag. The workflow checks
+the release version, checksum, and GitHub attestation before exchanging its
+short-lived GitHub OIDC identity and publishing `flecha.flecha-language`.
+No Marketplace PAT is stored.
 
-Package-manager publication therefore follows the release, but its recipes and
-validation are prepared before the tag.
+Open VSX remains a separate promotion. It requires the `flecha` namespace, an
+Eclipse publisher agreement, and an Open VSX publishing identity before the same
+qualified VSIX can be uploaded for VSCodium-compatible registries.
+
+## Release provenance and channel order
+
+Flecha 0.4.0 was published from the qualified release commit after the complete
+test suite, sanitizers, stress and hardening campaigns, package qualification,
+and clean-install checks passed. The `v0.4.0` tag identifies that coordinated
+compiler, runtime, standard-library, Longbow, language-server, and editor
+toolchain.
+
+The GitHub Release is the source of truth for the portable bundles, native
+packages, installers, checksums, distribution metadata, and build-provenance
+attestations. Package-manager channels are promoted separately from those exact
+qualified hashes, so a channel may become available after the GitHub assets.
+The fallback installers remain valid while a channel is awaiting promotion.
+
+Future releases follow the same order: qualify the release commit, publish and
+verify the GitHub assets, then promote their immutable hashes to Homebrew,
+WinGet, MSYS2, APT, AUR, and any approved extension marketplaces.

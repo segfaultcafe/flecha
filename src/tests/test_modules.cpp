@@ -1151,6 +1151,12 @@ TEST_F(ModuleTests, RejectsDuplicateDeclarationsAndMixedModulePrivacy) {
 }
 TEST_F(ModuleTests, HidesInternalNamesInDuplicateTypeDiagnostics) {
     Write("first.fl", "module first; export i32 value() { return 1; }");
+    Write("structure_one.fl", R"(module diagnostics;
+        export structure Record { i32 value; };
+    )");
+    Write("structure_two.fl", R"(module diagnostics;
+        export structure Record { i32 value; };
+    )");
     Write("error_one.fl", R"(module diagnostics;
         export error FletuiError { NotATerminal }
     )");
@@ -1169,6 +1175,9 @@ TEST_F(ModuleTests, HidesInternalNamesInDuplicateTypeDiagnostics) {
     )");
 
     const std::string diagnostics = Check();
+    EXPECT_NE(diagnostics.find("duplicate overload of 'Record::init'"),
+              std::string::npos)
+        << diagnostics;
     EXPECT_NE(diagnostics.find("duplicate declaration of 'FletuiError'"),
               std::string::npos)
         << diagnostics;

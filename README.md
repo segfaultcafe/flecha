@@ -75,28 +75,28 @@ cmake --build build --target package
 The packages contain the Flecha compiler, Longbow, `flecha-lsp`, their required
 shared runtime dependencies, the Flecha runtime and standard library,
 reference documentation, and Visual Studio Code and Neovim support.
-See the [`0.4.0 release notes`](docs/release_0_4_0.md) for supported targets,
+See the [`0.4.1 release notes`](docs/release_0_4_1.md) for supported targets,
 installation, migration, and release qualification.
 
-### Install Flecha 0.4.0
+### Install Flecha 0.4.1
 
 The Windows installer and Debian package install `flecha`, `longbow`, and
 `flecha-lsp` together. Download them from the
-[Flecha 0.4.0 release](https://github.com/segfaultcafe/flecha/releases/tag/v0.4.0)
+[Flecha 0.4.1 release](https://github.com/segfaultcafe/flecha/releases/tag/v0.4.1)
 and verify `SHA256SUMS` or the GitHub build-provenance attestation before
 installation:
 
 ```text
-flecha-0.4.0-windows-x86_64.exe
-flecha-0.4.0-linux-x86_64.deb
+flecha-0.4.1-windows-x86_64.exe
+flecha-0.4.1-linux-x86_64.deb
 ```
 
-Flecha 0.4.0 Windows artifacts are not Authenticode-signed, so Windows
+Flecha 0.4.1 Windows artifacts are not Authenticode-signed, so Windows
 SmartScreen may display an unrecognized-app warning. Verify a downloaded asset
 with GitHub CLI before running it:
 
 ```sh
-gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+gh attestation verify flecha-0.4.1-windows-x86_64.exe \
   --repo segfaultcafe/flecha
 ```
 
@@ -104,7 +104,7 @@ Linux and macOS can use the checksum-verifying fallback installer:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSLO \
-  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.sh
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.1/install.sh
 sh install.sh
 ```
 
@@ -364,6 +364,7 @@ Makefile                Convenient build, test, and example targets
 - [`docs/release_0_3_1.md`](docs/release_0_3_1.md) — v0.3.1 JSON slice bug-fix notes
 - [`docs/release_0_3_2.md`](docs/release_0_3_2.md) — v0.3.2 analyzer protocol and correctness fixes
 - [`docs/release_0_3_3.md`](docs/release_0_3_3.md) — v0.3.3 Longbow development-toolchain compatibility fix
+- [`docs/release_0_4_1.md`](docs/release_0_4_1.md) — v0.4.1 analyzer diagnostics and release-tooling fixes
 - [`docs/release_0_4_0.md`](docs/release_0_4_0.md) — v0.4.0 release, installation, migration, and limitations
 - [`docs/distribution.md`](docs/distribution.md) — native packages, fallback installers, signing, and channel promotion
 - [`docs/standard_library.md`](docs/standard_library.md) — generated public module and declaration index
