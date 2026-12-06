@@ -21,7 +21,7 @@ The Debian and Windows packages are tested after installation in the same clean
 consumer jobs that exercise the portable archives. Publication stops if the
 compiler, language server, bundled runtime, or native smoke test fails.
 
-Flecha 0.4.0 intentionally publishes the Windows executables and installer
+Flecha 0.4.1 publishes the Windows executables and installer
 without Authenticode signatures. Windows Defender SmartScreen can therefore
 show an unrecognized-app warning, and managed Windows installations may refuse
 to run them. A self-signed certificate would not improve public trust, so the
@@ -33,7 +33,7 @@ From the directory containing a downloaded release asset, verify its build
 provenance with GitHub CLI:
 
 ```sh
-gh attestation verify flecha-0.4.0-windows-x86_64.exe \
+gh attestation verify flecha-0.4.1-windows-x86_64.exe \
   --repo segfaultcafe/flecha
 ```
 
@@ -44,12 +44,12 @@ check used by the fallback installers and package-manager recipes.
 
 ## Fallback installers
 
-After `v0.4.0` is published, Linux and macOS users can install the compiler and
+After `v0.4.1` is published, Linux and macOS users can install the compiler and
 language server together with:
 
 ```sh
 curl --proto '=https' --tlsv1.2 -fsSLO \
-  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.sh
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.1/install.sh
 sh install.sh
 ```
 
@@ -57,7 +57,7 @@ Windows PowerShell users can use:
 
 ```powershell
 Invoke-WebRequest `
-  https://github.com/segfaultcafe/flecha/releases/download/v0.4.0/install.ps1 `
+  https://github.com/segfaultcafe/flecha/releases/download/v0.4.1/install.ps1 `
   -OutFile install.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -86,7 +86,7 @@ The release workflow attaches this metadata as
 
 ```sh
 python3 tools/generate_distribution_metadata.py \
-  --version 0.4.0 \
+  --version 0.4.1 \
   --checksums path/to/SHA256SUMS \
   --output build/distribution-metadata
 ```
@@ -112,7 +112,7 @@ Build an APT tree from the qualified `.deb` with:
 
 ```sh
 packaging/apt/build-repository.sh \
-  flecha-0.4.0-linux-x86_64.deb \
+  flecha-0.4.1-linux-x86_64.deb \
   build/flecha-apt stable FLECHA_APT_SIGNING_KEY
 ```
 
