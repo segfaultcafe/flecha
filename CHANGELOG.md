@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- Missing enum and error variant diagnostics show source-level type names
+  instead of internal logical-module prefixes.
+
 ## 0.4.1 - 2026-12-04
 
 Flecha 0.4.1 is a focused correctness and release-tooling patch for the 0.4

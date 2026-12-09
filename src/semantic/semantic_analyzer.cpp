@@ -4918,8 +4918,8 @@ SemanticType SemanticAnalyzer::AnalyzeMatch(
                 if (variant == enumeration->variants.end()) {
                     Report(diagnostics::DiagnosticCode::InvalidMatch,
                            arm.PatternRange(),
-                           "enum '" + valueType.Name() + "' has no variant '" +
-                               arm.Variant() + "'");
+                           "enum '" + DiagnosticName(valueType.Name()) +
+                               "' has no variant '" + arm.Variant() + "'");
                 } else if (!covered.insert(arm.Variant()).second) {
                     Report(diagnostics::DiagnosticCode::InvalidMatch,
                            arm.PatternRange(),
@@ -5545,8 +5545,8 @@ SemanticType SemanticAnalyzer::AnalyzeMemberAccess(
         if (variant == enumeration.variants.end()) {
             Report(diagnostics::DiagnosticCode::InvalidMember,
                    expression.MemberRange(),
-                   "enum '" + symbol->Type().Name() + "' has no variant '" +
-                       expression.Member() + "'");
+                   "enum '" + DiagnosticName(symbol->Type().Name()) +
+                       "' has no variant '" + expression.Member() + "'");
             return SemanticType::Error();
         }
         return symbol->Type();
@@ -5618,8 +5618,8 @@ SemanticType SemanticAnalyzer::AnalyzeMemberAccess(
         variants.end()) {
         Report(diagnostics::DiagnosticCode::InvalidMember,
                expression.MemberRange(),
-               "error type '" + symbol->Type().Name() + "' has no variant '" +
-                   expression.Member() + "'");
+               "error type '" + DiagnosticName(symbol->Type().Name()) +
+                   "' has no variant '" + expression.Member() + "'");
         return SemanticType::Error();
     }
     return symbol->Type();

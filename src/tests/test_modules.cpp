@@ -1186,6 +1186,29 @@ TEST_F(ModuleTests, HidesInternalNamesInDuplicateTypeDiagnostics) {
         << diagnostics;
     EXPECT_EQ(diagnostics.find("$m"), std::string::npos) << diagnostics;
 }
+TEST_F(ModuleTests, HidesInternalNamesInMissingVariantDiagnostics) {
+    Write("types.fl", R"(module types;
+        export error FramingError { BodyTooLarge }
+        export enum State { Ready }
+    )");
+    Write("main.fl", R"(module main;
+        @imports :: root::types;
+        void main() {
+            error framing = types::FramingError.BodyTooLare;
+            types::State state = types::State.Missing;
+        }
+    )");
+
+    const std::string diagnostics = Check();
+    EXPECT_NE(diagnostics.find(
+                  "error type 'FramingError' has no variant 'BodyTooLare'"),
+              std::string::npos)
+        << diagnostics;
+    EXPECT_NE(diagnostics.find("enum 'State' has no variant 'Missing'"),
+              std::string::npos)
+        << diagnostics;
+    EXPECT_EQ(diagnostics.find("$m"), std::string::npos) << diagnostics;
+}
 TEST_F(ModuleTests, RequiresImportsBeforeDeclarationsAndRejectsWrongDirective) {
     Write("main.fl", "module main; void main() {} @imports :: root::a;");
     EXPECT_FALSE(Check().empty());
