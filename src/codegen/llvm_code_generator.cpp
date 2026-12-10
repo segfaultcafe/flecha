@@ -3687,6 +3687,10 @@ llvm::Value* LlvmCodeGenerator::EmitCast(
         (sourceType.Kind() == semantic::SemanticTypeKind::Char &&
          expression.Type().Kind() == semantic::SemanticTypeKind::U8))
         return value;
+    if (sourceType.Kind() == semantic::SemanticTypeKind::Enum &&
+        expression.Type().WithoutConst() ==
+            sourceType.Enum()->backing.WithoutConst())
+        return value;
 
     if (sourceType.IsInteger() && expression.Type().IsInteger()) {
         return _builder.CreateIntCast(value, targetType,

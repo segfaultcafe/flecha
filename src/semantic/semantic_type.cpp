@@ -674,6 +674,9 @@ bool CanExplicitlyCast(SemanticType source, SemanticType destination) {
         return true;
     if (source.IsCompound() || destination.IsCompound()) return false;
     if (source.WithoutConst() == destination.WithoutConst()) return true;
+    if (source.Kind() == SemanticTypeKind::Enum)
+        return destination.WithoutConst() ==
+               source.Enum()->backing.WithoutConst();
     if ((source.Kind() == SemanticTypeKind::U8 &&
          destination.Kind() == SemanticTypeKind::Char) ||
         (source.Kind() == SemanticTypeKind::Char &&
