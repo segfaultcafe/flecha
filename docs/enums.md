@@ -30,8 +30,20 @@ TokenKind kind = TokenKind.Identifier;
 ```
 
 Enums are nominal. Two enums with the same backing type and discriminants are
-still different types, and there are currently no implicit or explicit
-integer-to-enum or enum-to-integer conversions.
+still different types, and there are no implicit conversions between enums and
+integers. An enum value may be converted explicitly only to its exact declared
+backing type, using either cast syntax:
+
+```flecha
+enum InspectorMessage: u32 { Inspect = 7, }
+
+u32 first = InspectorMessage.Inspect.cast<u32>;
+u32 second = InspectorMessage.Inspect as u32;
+```
+
+The target must be `u32` in this example. Conversions to another integer or
+floating-point type are rejected, even when an additional numeric conversion
+could represent the value. Integer-to-enum casts also remain rejected.
 
 ## Defaults and comparison
 
@@ -97,8 +109,9 @@ raw pointers. A structure field or runtime-sized array element that requires
 default construction needs the enum to declare a default variant. Non-zero
 defaults are emitted as semantic initialization rather than bytewise zeroing.
 
-The numeric representation is an implementation detail of the declared enum;
-enum types are not currently permitted in `extern` signatures. Enums can be
+The numeric representation follows the declared backing type and discriminant
+values and is observable through an explicit cast to that backing type. Enum
+types are not currently permitted in `extern` signatures. Enums can also be
 inspected with exhaustive `match` expressions. See
 [enum matching](match.md) for patterns, wildcard arms, result typing, and the
 current restrictions.
