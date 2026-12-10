@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+$')]
-    [string]$Version = '0.4.1',
+    [string]$Version = '0.4.2',
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Flecha'),
     [string]$ArchivePath,
     [string]$ChecksumsPath,
