@@ -385,6 +385,37 @@ TEST(NativeCompilerTests, KeepsNamespaceAttachmentWordsContextual) {
     std::filesystem::remove(executablePath);
 }
 
+TEST(NativeCompilerTests, InlinesEnumBackingCastsInApplicationTags) {
+    GeneratedSource result = Generate(R"(
+        enum InspectorMessage: u32 { Inspect = 20, }
+        enum ApplicationMessage { Refresh = 22, }
+        const u32 INSPECT_TAG = InspectorMessage.Inspect as u32;
+        const u32 REFRESH_TAG = ApplicationMessage.Refresh.cast<u32>;
+        i32 main() {
+            return (INSPECT_TAG + REFRESH_TAG) as i32;
+        }
+    )");
+    for (const auto& diagnostic : result.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.boundProgram, nullptr);
+
+    const std::filesystem::path executablePath =
+        std::filesystem::temp_directory_path() /
+        "flecha_native_enum_application_tag_test";
+    std::filesystem::remove(executablePath);
+    NativeCompiler compiler;
+    ASSERT_TRUE(compiler.Ready()) << compiler.Error();
+    ASSERT_TRUE(compiler.BuildExecutable(*result.boundProgram,
+                                         "enum_application_tag_test",
+                                         executablePath.string()))
+        << compiler.Error();
+    const std::string executablePathText = executablePath.string();
+    const llvm::StringRef arguments[] = {executablePathText};
+    EXPECT_EQ(llvm::sys::ExecuteAndWait(executablePathText, arguments), 42);
+    std::filesystem::remove(executablePath);
+}
+
 TEST(NativeCompilerTests, EmitsHexadecimalIntegerLiterals) {
     GeneratedSource result = Generate(R"(
         enum Code: u32 { Value = 0x6a09e667, }
@@ -633,6 +664,29 @@ TEST(LlvmCodeGeneratorTests, EmitsEnumDiscriminantsDefaultsAndMethods) {
     EXPECT_NE(ir.find("store i8 3"), std::string::npos);
     EXPECT_NE(ir.find("store i8 7"), std::string::npos);
     EXPECT_NE(ir.find("ret i8 8"), std::string::npos);
+}
+
+TEST(LlvmCodeGeneratorTests, PreservesRepresentationForEnumBackingCasts) {
+    GeneratedSource result = Generate(R"(
+        enum InspectorMessage { Inspect = 0x6a09e667, }
+        enum SignedTag: i8 { Negative = -1, Positive = 42, }
+        u32 tag_as(InspectorMessage message) { return message as u32; }
+        u32 tag_cast(InspectorMessage message) {
+            return message.cast<u32>;
+        }
+        i8 signed_as(SignedTag tag) { return tag as i8; }
+        i8 signed_cast(SignedTag tag) { return tag.cast<i8>; }
+    )");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    EXPECT_TRUE(result.generator->Error().empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("define i32 @tag_as(i32"), std::string::npos);
+    EXPECT_NE(ir.find("define i32 @tag_cast(i32"), std::string::npos);
+    EXPECT_NE(ir.find("define i8 @signed_as(i8"), std::string::npos);
+    EXPECT_NE(ir.find("define i8 @signed_cast(i8"), std::string::npos);
 }
 
 TEST(LlvmCodeGeneratorTests, EmitsVerifiedEnumMatchSwitches) {

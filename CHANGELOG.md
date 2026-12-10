@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `flecha --help`, `flecha -h`, and `flecha help` provide discoverable global
+  command help; every compiler command also accepts `--help` or `-h` for its
+  focused usage.
+
+### Fixed
+
+- Explicit enum-to-backing conversions accept both `value.cast<T>` and
+  `value as T` when `T` is exactly the enum's declared integer backing type.
+  Casts to other numeric types and integer-to-enum casts remain rejected.
+- Analyzer diagnostics for enum variants show source-level names instead of
+  leaking internal `$mN$` logical-module prefixes.
+
 ## 0.4.1 - 2026-12-04
 
 Flecha 0.4.1 is a focused correctness and release-tooling patch for the 0.4
