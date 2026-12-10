@@ -171,6 +171,8 @@ build/flecha --emit-object examples/llvm_poc.fl -o build/llvm_poc.o
 The complete command-line form is:
 
 ```text
+flecha <-h|--help>
+flecha help [command]
 flecha <check|build|test|--emit-llvm|--emit-object> <input.fl> [-o output]
        [--root source-directory] [--lib name=source-directory ...]
        [--package-graph graph.json]

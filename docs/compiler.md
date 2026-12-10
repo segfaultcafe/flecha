@@ -8,6 +8,8 @@ executable for the host platform.
 ## Commands
 
 ```text
+flecha <-h|--help>
+flecha help [COMMAND]
 flecha --version
 flecha check INPUT [--root DIR] [--lib NAME=DIR ...]
                    [--package-graph GRAPH]
@@ -22,6 +24,12 @@ flecha --emit-llvm INPUT [-o OUTPUT] [--root DIR] [--lib NAME=DIR ...]
 flecha --emit-object INPUT -o OUTPUT [--root DIR] [--lib NAME=DIR ...]
                                       [--package-graph GRAPH]
 ```
+
+`flecha --help`, `flecha -h`, and `flecha help` print the global command list
+to standard output and exit successfully. `flecha help COMMAND`,
+`flecha COMMAND --help`, and `flecha COMMAND -h` print focused usage for that
+command without reading an input file. Invalid invocations continue to print
+compact usage to standard error and return a nonzero status.
 
 Release builds report the package version, such as `flecha 0.1.1`. Builds from
 a Git checkout append the number of commits since the matching release tag and
