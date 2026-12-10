@@ -221,18 +221,88 @@ int Compile(const std::string& command, const std::string& input,
 }
 void PrintUsage(std::ostream& stream, const char* executable) {
     stream << "usage: " << executable
-        << " <check|build|test|--emit-llvm|--emit-object> <input.fl> [-o "
-           "output]"
-           " [--root source-directory] [--lib name=source-directory ...]"
-           " [--package-graph graph.json]"
-           " [--link object-or-library ...] [--verbose] [--whole-module]\n"
-        << "       " << executable << " analyze --stdio\n";
+           << " <check|build|test|--emit-llvm|--emit-object> <input.fl> [-o "
+              "output]"
+              " [--root source-directory] [--lib name=source-directory ...]"
+              " [--package-graph graph.json]"
+              " [--link object-or-library ...] [--verbose] [--whole-module]\n"
+           << "       " << executable << " analyze --stdio\n";
+}
+
+bool IsHelpOption(const std::string& argument) {
+    return argument == "-h" || argument == "--help";
+}
+
+void PrintHelp(std::ostream& stream, const char* executable) {
+    PrintUsage(stream, executable);
+    stream << "\nCommands:\n"
+           << "  check          analyze a source module\n"
+           << "  build          build a native executable\n"
+           << "  test           build and run a test module\n"
+           << "  --emit-llvm    emit textual LLVM IR\n"
+           << "  --emit-object  emit a native object file\n"
+           << "  analyze        run the analyzer protocol server\n"
+           << "\nOptions:\n"
+           << "  -h, --help     show help and exit\n"
+           << "  --version      show version and exit\n"
+           << "\nRun '" << executable
+           << " <command> --help' for command-specific help.\n";
+}
+
+bool PrintCommandHelp(std::ostream& stream, const char* executable,
+                      const std::string& command) {
+    const std::string common =
+        " [--root DIR] [--lib NAME=DIR ...] [--package-graph GRAPH]";
+    if (command == "check") {
+        stream << "usage: " << executable << " check INPUT" << common
+               << "\n\nAnalyze INPUT without creating an artifact.\n";
+    } else if (command == "build") {
+        stream << "usage: " << executable << " build INPUT -o OUTPUT" << common
+               << " [--link OBJECT-OR-LIBRARY ...]\n\n"
+               << "Build INPUT as a host-native executable.\n";
+    } else if (command == "test") {
+        stream << "usage: " << executable << " test INPUT_TEST" << common
+               << " [--link OBJECT-OR-LIBRARY ...] [--verbose]"
+                  " [--whole-module]\n\n"
+               << "Build and run tests selected from INPUT_TEST.\n";
+    } else if (command == "--emit-llvm") {
+        stream << "usage: " << executable << " --emit-llvm INPUT [-o OUTPUT]"
+               << common << "\n\nEmit textual LLVM IR to stdout or OUTPUT.\n";
+    } else if (command == "--emit-object") {
+        stream << "usage: " << executable << " --emit-object INPUT -o OUTPUT"
+               << common << "\n\nEmit a native object file.\n";
+    } else if (command == "analyze") {
+        stream << "usage: " << executable << " analyze --stdio\n\n"
+               << "Run the analyzer protocol server over standard I/O.\n";
+    } else {
+        return false;
+    }
+    return true;
 }
 }  // namespace
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--version") {
         std::cout << "flecha " << flecha::VERSION << "\n";
         return 0;
+    }
+    if (argc == 2 && IsHelpOption(argv[1])) {
+        PrintHelp(std::cout, argv[0]);
+        return 0;
+    }
+    if (argc >= 2 && std::string(argv[1]) == "help") {
+        if (argc == 2) {
+            PrintHelp(std::cout, argv[0]);
+            return 0;
+        }
+        if (argc == 3 && PrintCommandHelp(std::cout, argv[0], argv[2]))
+            return 0;
+        PrintUsage(std::cerr, argv[0]);
+        return 1;
+    }
+    if (argc == 3 && IsHelpOption(argv[2])) {
+        if (PrintCommandHelp(std::cout, argv[0], argv[1])) return 0;
+        PrintUsage(std::cerr, argv[0]);
+        return 1;
     }
     if (argc >= 2 && std::string(argv[1]) == "analyze") {
         if (argc != 3 || std::string(argv[2]) != "--stdio") {

@@ -216,6 +216,12 @@ set_tests_properties(CliTests.FlechaVersion PROPERTIES
     PASS_REGULAR_EXPRESSION "^flecha ${PROJECT_VERSION}"
 )
 add_test(
+    NAME CliTests.FlechaHelp
+    COMMAND ${CMAKE_COMMAND}
+        -DFLECHA_COMPILER=$<TARGET_FILE:flecha>
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/verify_flecha_help.cmake
+)
+add_test(
     NAME CliTests.AnalyzerStdio
     COMMAND ${CMAKE_COMMAND}
         -DFLECHA_COMPILER=$<TARGET_FILE:flecha>
