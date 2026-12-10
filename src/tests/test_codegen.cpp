@@ -635,6 +635,29 @@ TEST(LlvmCodeGeneratorTests, EmitsEnumDiscriminantsDefaultsAndMethods) {
     EXPECT_NE(ir.find("ret i8 8"), std::string::npos);
 }
 
+TEST(LlvmCodeGeneratorTests, PreservesRepresentationForEnumBackingCasts) {
+    GeneratedSource result = Generate(R"(
+        enum InspectorMessage { Inspect = 0x6a09e667, }
+        enum SignedTag: i8 { Negative = -1, Positive = 42, }
+        u32 tag_as(InspectorMessage message) { return message as u32; }
+        u32 tag_cast(InspectorMessage message) {
+            return message.cast<u32>;
+        }
+        i8 signed_as(SignedTag tag) { return tag as i8; }
+        i8 signed_cast(SignedTag tag) { return tag.cast<i8>; }
+    )");
+
+    ASSERT_FALSE(result.diagnostics.HasErrors());
+    ASSERT_NE(result.module, nullptr) << result.generator->Error();
+    EXPECT_TRUE(VerifyModule(*result.module).empty());
+    EXPECT_TRUE(result.generator->Error().empty());
+    const std::string ir = ModuleText(*result.module);
+    EXPECT_NE(ir.find("define i32 @tag_as(i32"), std::string::npos);
+    EXPECT_NE(ir.find("define i32 @tag_cast(i32"), std::string::npos);
+    EXPECT_NE(ir.find("define i8 @signed_as(i8"), std::string::npos);
+    EXPECT_NE(ir.find("define i8 @signed_cast(i8"), std::string::npos);
+}
+
 TEST(LlvmCodeGeneratorTests, EmitsVerifiedEnumMatchSwitches) {
     GeneratedSource result = Generate(R"(
         enum TokenKind: u8 { Identifier = 2, Number = 7, End = 9, }
