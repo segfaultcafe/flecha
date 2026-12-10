@@ -5905,6 +5905,39 @@ TEST(SemanticEnumTests, RequiresDefaultsForNoneAndKeepsEnumsNominal) {
               nullptr);
 }
 
+TEST(SemanticEnumTests, CastsValuesOnlyToTheirDeclaredBackingType) {
+    Analysis valid = Analyze(R"(
+        enum DefaultTag { First = 7, Second = 11, }
+        enum SignedTag: i8 { Negative = -1, Positive = 42, }
+        u32 default_tag(DefaultTag value) {
+            return value.cast<u32> + (value as u32);
+        }
+        i8 signed_tag(SignedTag value) {
+            return value.cast<i8> + (value as i8);
+        }
+    )");
+    for (const Diagnostic& diagnostic : valid.diagnostics.Diagnostics())
+        ADD_FAILURE() << diagnostic.message;
+    EXPECT_FALSE(valid.diagnostics.HasErrors());
+
+    for (const std::string& expression : {
+             "DefaultTag.First.cast<i32>",
+             "DefaultTag.First as u64",
+             "DefaultTag.First as f32",
+             "SignedTag.Positive.cast<u8>",
+             "7 as DefaultTag",
+         }) {
+        SCOPED_TRACE(expression);
+        Analysis invalid = Analyze(R"(
+            enum DefaultTag { First = 7, }
+            enum SignedTag: i8 { Positive = 42, }
+            void use() { )" + expression +
+                                   "; }");
+        EXPECT_NE(FindDiagnostic(invalid, DiagnosticCode::InvalidCast),
+                  nullptr);
+    }
+}
+
 TEST(SemanticEnumTests, RejectsInvalidDeclarationsAndReservedLifecycleNames) {
     for (const std::string& source : {
              "enum Empty {}",
