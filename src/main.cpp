@@ -219,9 +219,8 @@ int Compile(const std::string& command, const std::string& input,
     }
     return result < 0 ? 1 : result;
 }
-void PrintUsage(const char* executable) {
-    std::cerr
-        << "usage: " << executable
+void PrintUsage(std::ostream& stream, const char* executable) {
+    stream << "usage: " << executable
         << " <check|build|test|--emit-llvm|--emit-object> <input.fl> [-o "
            "output]"
            " [--root source-directory] [--lib name=source-directory ...]"
@@ -237,7 +236,7 @@ int main(int argc, char** argv) {
     }
     if (argc >= 2 && std::string(argv[1]) == "analyze") {
         if (argc != 3 || std::string(argv[2]) != "--stdio") {
-            PrintUsage(argv[0]);
+            PrintUsage(std::cerr, argv[0]);
             return 1;
         }
         try {
@@ -248,13 +247,13 @@ int main(int argc, char** argv) {
         }
     }
     if (argc < 3) {
-        PrintUsage(argv[0]);
+        PrintUsage(std::cerr, argv[0]);
         return 1;
     }
     const std::string command = argv[1];
     if (command != "check" && command != "build" && command != "test" &&
         command != "--emit-llvm" && command != "--emit-object") {
-        PrintUsage(argv[0]);
+        PrintUsage(std::cerr, argv[0]);
         return 1;
     }
     std::string output;
@@ -268,7 +267,7 @@ int main(int argc, char** argv) {
         const std::string option = argv[index];
         if (option == "--whole-module") {
             if (command != "test" || wholeTestModule) {
-                PrintUsage(argv[0]);
+                PrintUsage(std::cerr, argv[0]);
                 return 1;
             }
             wholeTestModule = true;
@@ -276,14 +275,14 @@ int main(int argc, char** argv) {
         }
         if (option == "--verbose") {
             if (command != "test" || verboseTests) {
-                PrintUsage(argv[0]);
+                PrintUsage(std::cerr, argv[0]);
                 return 1;
             }
             verboseTests = true;
             continue;
         }
         if (++index == argc) {
-            PrintUsage(argv[0]);
+            PrintUsage(std::cerr, argv[0]);
             return 1;
         }
         const std::string value = argv[index];
@@ -306,12 +305,12 @@ int main(int argc, char** argv) {
         } else if (option == "--link") {
             linkInputs.push_back(value);
         } else {
-            PrintUsage(argv[0]);
+            PrintUsage(std::cerr, argv[0]);
             return 1;
         }
     }
     if ((command == "build" || command == "--emit-object") && output.empty()) {
-        PrintUsage(argv[0]);
+        PrintUsage(std::cerr, argv[0]);
         return 1;
     }
     if (command != "build" && command != "test" && !linkInputs.empty()) {
