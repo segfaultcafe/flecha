@@ -1,0 +1,25 @@
+module source;
+under namespace root::compiler;
+
+structure SourceText {
+    private string contents;
+};
+
+SourceText SourceText::init(string contents) override {
+    return build SourceText {
+        self.contents = contents;
+    };
+}
+
+usize SourceText::len(&const self) {
+    return self->contents.len().cast<usize>;
+}
+
+(u8, bool) SourceText::byteAt(&const self, usize index) {
+    if index >= self->len() {
+        return (none, false);
+    }
+
+    u32 castedIndex = index.cast<u32>;
+    return (self->contents.at(castedIndex), true);
+}

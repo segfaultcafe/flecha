@@ -1,0 +1,86 @@
+module source_test;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::source
+    :: lib::std::tests::testing
+    :: lib::std::tests::asserts;
+
+test empty_input_has_zero_len(&testing::UnitTest t) {
+    text := source::SourceText::init("");
+    usize len = text.len();
+    usize expectedLen = 0;
+
+    asserts::numeric_equal(
+        t,
+        &len,
+        &expectedLen,
+        "empty input has zero len"
+    );
+}
+
+test abc_input_has_3_len(&testing::UnitTest t) {
+    abc := source::SourceText::init("abc");
+    usize len = abc.len();
+    usize expectedLen = 3;
+
+    asserts::numeric_equal(
+        t,
+        &len,
+        &expectedLen,
+        "'abc' source has length of 3"
+    );
+}
+
+test byte_at_empty_input_is_not_found(&testing::UnitTest t) {
+    text := source::SourceText::init("");
+    byte, found := text.byteAt(0);
+
+    asserts::is_false(t, found, "empty input has no first byte");
+}
+
+test byte_at_first_index_returns_first_byte(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    byte, found := text.byteAt(0);
+    u8 expectedByte = 'a';
+
+    asserts::is_true(t, found, "the first byte exists");
+    asserts::numeric_equal<u8>(
+        t,
+        &byte,
+        &expectedByte,
+        "the first byte is 'a'"
+    );
+}
+
+test byte_at_last_index_returns_last_byte(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    byte, found := text.byteAt(2);
+    u8 expectedByte = 'c';
+
+    asserts::is_true(t, found, "the last byte exists");
+    asserts::numeric_equal<u8>(
+        t,
+        &byte,
+        &expectedByte,
+        "the last byte is 'c'"
+    );
+}
+
+test byte_at_length_is_not_found(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    byte, found := text.byteAt(3);
+    asserts::is_false(t, found, "an index equal to the length is out of bounds");
+}
+
+test byte_at_very_large_index_is_not_found(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    usize index = u32.max_value.cast<usize>;
+    if index < usize.max_value {
+        // On wider targets, this index would narrow to zero.
+        index++;
+    }
+    byte, found := text.byteAt(index);
+
+    asserts::is_false(t, found, "a very large index is out of bounds");
+}

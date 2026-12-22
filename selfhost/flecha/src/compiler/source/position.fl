@@ -1,0 +1,29 @@
+module source;
+under namespace root::compiler;
+
+structure SourcePosition {
+    usize offset;
+    u32 line, column;
+};
+
+SourcePosition SourcePosition::init() override {
+    return build SourcePosition {
+        self.offset = 0;
+        self.line = 1;
+        self.column = 1;
+    };
+}
+
+void SourcePosition::advance(&self, u8 byte) {
+    self->offset++;
+    if byte == '\n'.cast<u8> {
+        self->newLine();
+    } else {
+        self->column++;
+    }
+}
+
+private void SourcePosition::newLine(&self) {
+    self->line++;
+    self->column = 1;
+}

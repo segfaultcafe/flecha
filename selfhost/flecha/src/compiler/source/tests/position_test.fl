@@ -1,0 +1,71 @@
+module source_test;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::source
+    :: lib::std::tests::testing
+    :: lib::std::tests::asserts;
+
+source::SourcePosition position_at(usize offset, u32 line, u32 column) {
+    return build source::SourcePosition {
+        self.offset = offset;
+        self.line = line;
+        self.column = column;
+    };
+}
+
+void assert_positions(
+    &testing::UnitTest t,
+    source::SourcePosition pos,
+    source::SourcePosition other
+) {
+    asserts::numeric_equal<usize>(
+        t,
+        &pos.offset,
+        &other.offset,
+        "offsets are numerically equal"
+    );
+
+    asserts::numeric_equal<u32>(
+        t,
+        &pos.line,
+        &other.line,
+        "lines are numerically equal"
+    );
+
+    asserts::numeric_equal<u32>(
+        t,
+        &pos.column,
+        &other.column,
+        "columns are numerically equal"
+    );
+}
+
+test initial_position_init(&testing::UnitTest t) {
+    position := source::SourcePosition::init();
+    expectedPosition := position_at(0, 1, 1);
+    assert_positions(t, position, expectedPosition);
+}
+
+test source_position_advance_no_newline(&testing::UnitTest t) {
+    position := source::SourcePosition::init();
+    position.advance(3);
+    expectedPosition := position_at(1, 1, 2);
+    assert_positions(t, position, expectedPosition);
+}
+
+test source_position_advance_newline(&testing::UnitTest t) {
+    position := source::SourcePosition::init();
+    position.advance('\n'.cast<u8>);
+    expectedPosition := position_at(1, 2, 1);
+    assert_positions(t, position, expectedPosition);
+}
+
+test source_position_advance_byte_to_newline(&testing::UnitTest t) {
+    position := source::SourcePosition::init();
+    position.advance(3);
+    position.advance('\n'.cast<u8>);
+    position.advance(3);
+    expectedPosition := position_at(3, 2, 2);
+    assert_positions(t, position, expectedPosition);
+}
