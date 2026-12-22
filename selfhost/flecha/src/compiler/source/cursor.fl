@@ -1,0 +1,32 @@
+module source;
+under namespace root::compiler;
+
+structure SourceCursor {
+    private &const SourceText text;
+    private SourcePosition position;
+};
+
+SourceCursor SourceCursor::init(&const SourceText text) override <-text {
+    return build SourceCursor {
+        self.text = text;
+        self.position = SourcePosition::init();
+    };
+}
+
+SourcePosition SourceCursor::position(&const self) {
+    return self->position;
+}
+
+(u8, bool) SourceCursor::currentByte(&const self) {
+    return self->text->byteAt(self->position.offset);
+}
+
+(u8, bool) SourceCursor::advance(&self) {
+    currByte, found := self->currentByte();
+    if !found {
+        return (0, false);
+    }
+
+    self->position.advance(currByte);
+    return (currByte, true);
+}
