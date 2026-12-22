@@ -114,6 +114,20 @@ counterpart: a source declaration only exposes its name and cannot define new
 semantics. The 0.4 compiler removes that special contract; JSON now uses library-owned
 behavior as described in [decorations.md](decorations.md).
 
+### Behavioral contracts
+
+Flecha 0.5.0 targets an initial, optional verification layer using function
+decorations for preconditions and postconditions. The first milestone covers
+loop-free scalar functions with existing wrapping integer semantics and
+diagnostics for failed or inconclusive obligations. Contracts are checked
+statically and introduce no implicit runtime assertions or crash effects.
+
+This work brings a limited form of machine-checkable program contracts into
+the pre-1.0 direction. The design remains proposed and unimplemented; see
+[Draft IFG 2026-0008](IFG/IFG_2026_0008.txt) and the
+[0.5.0 plan](release_0_5_0.md). Collection invariants and broader verification
+remain later extensions.
+
 ### Compiler-enabling libraries
 
 A self-hosted compiler needs the same foundations as other substantial native
@@ -191,8 +205,8 @@ go once it owns its toolchain and has a stable foundation.
 - Targets beyond ordinary desktop and server programs, including embedded and
   bare-metal systems, operating-system components, WebAssembly, and other
   constrained or heterogeneous environments.
-- Stronger correctness tools around ownership, concurrency, unsafe boundaries,
-  reproducibility, and machine-checkable program contracts.
+- Broader correctness tools around ownership, concurrency, unsafe boundaries,
+  reproducibility, and program contracts beyond the initial scalar verifier.
 
 Flecha 2.0, if and when it exists, should be defined by discoveries made while
 building and using 1.x—not by locking today's guesses into tomorrow's language.
