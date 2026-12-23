@@ -5,6 +5,20 @@ under namespace root::compiler;
     :: root::compiler::source
     :: lib::std::text::ascii;
 
+func BytePredicate(u8 byte) => (bool);
+
+structure TokenContext {
+    source::SourcePosition startPosition;
+    TokenKind kind;
+};
+
+TokenContext TokenContext::init(source::SourcePosition start) override {
+    return build TokenContext {
+        self.startPosition = start;
+        self.kind = TokenKind.Invalid;
+    };
+}
+
 quiver structure Tokenizer {
     private source::SourceCursor cursor;
 };
@@ -25,8 +39,21 @@ Token Tokenizer::nextToken(&self) {
         return Token::init(TokenKind.EndOfFile, srcRange);
     }
 
+    tokenCtx := TokenContext::init(start);
     if is_identifier_start(byte) {
-        return self->scanIdentifier(start);
+        tokenCtx.kind = TokenKind.Identifier;
+        return self->scanWhile(tokenCtx, is_identifier_continue);
+    }
+
+    singleKind, found := is_single_kind_start(byte);
+    if found {
+        tokenCtx.kind = singleKind;
+        return self->scanSingleKind(tokenCtx);
+    }
+
+    if is_number_literal(byte) {
+        tokenCtx.kind = TokenKind.NumberLiteral;
+        return self->scanWhile(tokenCtx, is_number_literal);
     }
 
     self->cursor.advance();
@@ -35,11 +62,15 @@ Token Tokenizer::nextToken(&self) {
     return Token::init(TokenKind.Invalid, srcRange);
 }
 
-private Token Tokenizer::scanIdentifier(&self, source::SourcePosition start) {
+private Token Tokenizer::scanWhile(
+    &self,
+    TokenContext ctx,
+    BytePredicate conditionFn
+) {
     self->cursor.advance();
     while true {
         nextByte, hasNext := self->cursor.currentByte();
-        if !hasNext or !is_identifier_continue(nextByte) {
+        if !hasNext or !conditionFn(nextByte) {
             break;
         }
 
@@ -47,8 +78,18 @@ private Token Tokenizer::scanIdentifier(&self, source::SourcePosition start) {
     }
 
     end := self->cursor.position();
-    srcRange := source::SourceRange::init(start, end);
-    return Token::init(TokenKind.Identifier, srcRange);
+    srcRange := source::SourceRange::init(ctx.startPosition, end);
+    return Token::init(ctx.kind, srcRange);
+}
+
+private Token Tokenizer::scanSingleKind(
+    &self,
+    TokenContext ctx
+) {
+    self->cursor.advance();
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(ctx.startPosition, end);
+    return Token::init(ctx.kind, srcRange);
 }
 
 private void Tokenizer::skipWhitespace(&self) {
@@ -68,4 +109,38 @@ bool is_identifier_start(u8 byte) {
 
 bool is_identifier_continue(u8 byte) {
     return ascii::is_ascii_alphanumeric(byte.cast<char>) or byte == '_'.cast<u8>;
+}
+
+bool is_number_literal(u8 byte) {
+    return ascii::is_ascii_digit(byte.cast<char>);
+}
+
+(TokenKind, bool) is_single_kind_start(u8 byte) {
+    char c = byte.cast<char>;
+    if c == '[' {
+        return (TokenKind.LBracket, true);
+    }
+    if c == '{' {
+        return (TokenKind.LCurly, true);
+    }
+    if c == '(' {
+        return (TokenKind.LParen, true);
+    }
+    if c == ']' {
+        return (TokenKind.RBracket, true);
+    }
+    if c == '}' {
+        return (TokenKind.RCurly, true);
+    }
+    if c == ')' {
+        return (TokenKind.RParen, true);
+    }
+    if c == ';' {
+        return (TokenKind.SemiColon, true);
+    }
+    if c == ',' {
+        return (TokenKind.Comma, true);
+    }
+
+    return (none, false);
 }

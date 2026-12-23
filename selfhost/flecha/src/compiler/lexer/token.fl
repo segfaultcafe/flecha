@@ -7,7 +7,16 @@ under namespace root::compiler;
 quiver enum TokenKind: u8 {
     default Invalid,
     Identifier,
-    EndOfFile
+    EndOfFile,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LCurly,
+    RCurly,
+    Comma,
+    SemiColon,
+    NumberLiteral
 }
 
 quiver structure Token {
