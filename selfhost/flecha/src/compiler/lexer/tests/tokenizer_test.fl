@@ -287,3 +287,362 @@ test invalid_byte_between_numbers_is_preserved(&testing::UnitTest t) {
     assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, secondStart, end);
     assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
 }
+
+test single_fractional_digit_at_eof_forms_one_float_literal(&testing::UnitTest t) {
+    text := source::SourceText::init("42.5");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(4, 1, 5);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test zero_integer_and_fractional_parts_form_a_float_literal(&testing::UnitTest t) {
+    text := source::SourceText::init("0.0");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test trailing_dot_is_left_for_the_next_token(&testing::UnitTest t) {
+    text := source::SourceText::init("42.");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(2, 1, 3);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, numberEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test dot_before_an_identifier_is_not_part_of_a_number(&testing::UnitTest t) {
+    text := source::SourceText::init("42.name");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(2, 1, 3);
+    identifierStart := source::position_at(3, 1, 4);
+    end := source::position_at(7, 1, 8);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, numberEnd, identifierStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, identifierStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test fractional_part_must_start_with_a_digit(&testing::UnitTest t) {
+    text := source::SourceText::init("42.a5");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(2, 1, 3);
+    identifierStart := source::position_at(3, 1, 4);
+    end := source::position_at(5, 1, 6);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, numberEnd, identifierStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, identifierStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test float_stops_before_a_second_dot(&testing::UnitTest t) {
+    text := source::SourceText::init("42.5.6");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    floatEnd := source::position_at(4, 1, 5);
+    numberStart := source::position_at(5, 1, 6);
+    end := source::position_at(6, 1, 7);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, start, floatEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, floatEnd, numberStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, numberStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test float_preserves_following_punctuation_and_integer_tokens(&testing::UnitTest t) {
+    text := source::SourceText::init("call(12.345,7);");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    callEnd := source::position_at(4, 1, 5);
+    floatStart := source::position_at(5, 1, 6);
+    floatEnd := source::position_at(11, 1, 12);
+    numberStart := source::position_at(12, 1, 13);
+    numberEnd := source::position_at(13, 1, 14);
+    closeEnd := source::position_at(14, 1, 15);
+    end := source::position_at(15, 1, 16);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, start, callEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.LParen, callEnd, floatStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, floatStart, floatEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Comma, floatEnd, numberStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, numberStart, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.RParen, numberEnd, closeEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.SemiColon, closeEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test whitespace_separates_floats_and_preserves_multiline_ranges(&testing::UnitTest t) {
+    text := source::SourceText::init(" \n12.345 6.7\n8");
+    tokenizer := lexer::Tokenizer::init(&text);
+    firstStart := source::position_at(2, 2, 1);
+    firstEnd := source::position_at(8, 2, 7);
+    secondStart := source::position_at(9, 2, 8);
+    secondEnd := source::position_at(12, 2, 11);
+    numberStart := source::position_at(13, 3, 1);
+    end := source::position_at(14, 3, 2);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, firstStart, firstEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, secondStart, secondEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, numberStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test single_dot_at_eof_is_one_token(&testing::UnitTest t) {
+    text := source::SourceText::init(".");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(1, 1, 2);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test two_dots_at_eof_remain_separate_tokens(&testing::UnitTest t) {
+    text := source::SourceText::init("..");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    middle := source::position_at(1, 1, 2);
+    end := source::position_at(2, 1, 3);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, start, middle);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, middle, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test three_dots_at_eof_form_one_ellipsis(&testing::UnitTest t) {
+    text := source::SourceText::init("...");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test four_dots_form_an_ellipsis_then_a_dot(&testing::UnitTest t) {
+    text := source::SourceText::init("....");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    ellipsisEnd := source::position_at(3, 1, 4);
+    end := source::position_at(4, 1, 5);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, start, ellipsisEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, ellipsisEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test longer_dot_run_is_grouped_into_ellipses_then_remaining_dot(&testing::UnitTest t) {
+    text := source::SourceText::init(".......");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    firstEnd := source::position_at(3, 1, 4);
+    secondEnd := source::position_at(6, 1, 7);
+    end := source::position_at(7, 1, 8);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, start, firstEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, firstEnd, secondEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, secondEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test ellipsis_preserves_adjacent_identifiers(&testing::UnitTest t) {
+    text := source::SourceText::init("item...name");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    firstEnd := source::position_at(4, 1, 5);
+    ellipsisEnd := source::position_at(7, 1, 8);
+    end := source::position_at(11, 1, 12);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, start, firstEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, firstEnd, ellipsisEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, ellipsisEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test ellipsis_after_an_integer_is_not_a_fractional_part(&testing::UnitTest t) {
+    text := source::SourceText::init("42...5");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(2, 1, 3);
+    ellipsisEnd := source::position_at(5, 1, 6);
+    end := source::position_at(6, 1, 7);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, numberEnd, ellipsisEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, ellipsisEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test ellipsis_after_a_float_preserves_the_next_number(&testing::UnitTest t) {
+    text := source::SourceText::init("42.5...6");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    floatEnd := source::position_at(4, 1, 5);
+    ellipsisEnd := source::position_at(7, 1, 8);
+    end := source::position_at(8, 1, 9);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.FloatLiteral, start, floatEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Ellipsis, floatEnd, ellipsisEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, ellipsisEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test whitespace_separated_dots_do_not_form_an_ellipsis(&testing::UnitTest t) {
+    text := source::SourceText::init(".\n. .");
+    tokenizer := lexer::Tokenizer::init(&text);
+    firstStart := source::position_at(0, 1, 1);
+    firstEnd := source::position_at(1, 1, 2);
+    secondStart := source::position_at(2, 2, 1);
+    secondEnd := source::position_at(3, 2, 2);
+    thirdStart := source::position_at(4, 2, 3);
+    end := source::position_at(5, 2, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, firstStart, firstEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, secondStart, secondEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, thirdStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test lowercase_hex_prefix_and_digits_form_one_number_literal(&testing::UnitTest t) {
+    text := source::SourceText::init("0x2a");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(4, 1, 5);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test uppercase_hex_prefix_and_digits_form_one_number_literal(&testing::UnitTest t) {
+    text := source::SourceText::init("0XCAFE");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(6, 1, 7);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test hex_digit_run_accepts_decimal_digits_and_both_letter_cases(&testing::UnitTest t) {
+    text := source::SourceText::init("0x0123456789abcdefABCDEF");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(24, 1, 25);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test single_zero_hex_digit_at_eof_is_a_number_literal(&testing::UnitTest t) {
+    text := source::SourceText::init("0x0");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test incomplete_hex_prefix_falls_back_to_decimal_and_identifier(&testing::UnitTest t) {
+    text := source::SourceText::init("0x");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(1, 1, 2);
+    end := source::position_at(2, 1, 3);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, numberEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test non_hex_first_digit_falls_back_without_consuming_identifier(&testing::UnitTest t) {
+    text := source::SourceText::init("0xG");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(1, 1, 2);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, numberEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test incomplete_hex_prefix_does_not_consume_following_punctuation(&testing::UnitTest t) {
+    text := source::SourceText::init("0x;");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    numberEnd := source::position_at(1, 1, 2);
+    identifierEnd := source::position_at(2, 1, 3);
+    end := source::position_at(3, 1, 4);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, numberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, numberEnd, identifierEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.SemiColon, identifierEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test hex_literals_preserve_following_punctuation_and_multiline_ranges(&testing::UnitTest t) {
+    text := source::SourceText::init("\ncall(0x2a,0X0);");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(1, 2, 1);
+    callEnd := source::position_at(5, 2, 5);
+    firstStart := source::position_at(6, 2, 6);
+    firstEnd := source::position_at(10, 2, 10);
+    secondStart := source::position_at(11, 2, 11);
+    secondEnd := source::position_at(14, 2, 14);
+    closeEnd := source::position_at(15, 2, 15);
+    end := source::position_at(16, 2, 16);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, start, callEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.LParen, callEnd, firstStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, firstStart, firstEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Comma, firstEnd, secondStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, secondStart, secondEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.RParen, secondEnd, closeEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.SemiColon, closeEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test hex_literals_stop_before_non_hex_letters_and_underscores(&testing::UnitTest t) {
+    text := source::SourceText::init("0x2g 0xA_tail");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    firstNumberEnd := source::position_at(3, 1, 4);
+    firstIdentifierEnd := source::position_at(4, 1, 5);
+    secondNumberStart := source::position_at(5, 1, 6);
+    secondNumberEnd := source::position_at(8, 1, 9);
+    end := source::position_at(13, 1, 14);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, firstNumberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, firstNumberEnd, firstIdentifierEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, secondNumberStart, secondNumberEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Identifier, secondNumberEnd, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}
+
+test hex_literal_stops_before_a_dot_followed_by_a_decimal_digit(&testing::UnitTest t) {
+    text := source::SourceText::init("0x1.2");
+    tokenizer := lexer::Tokenizer::init(&text);
+    start := source::position_at(0, 1, 1);
+    hexEnd := source::position_at(3, 1, 4);
+    decimalStart := source::position_at(4, 1, 5);
+    end := source::position_at(5, 1, 6);
+
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, start, hexEnd);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.Dot, hexEnd, decimalStart);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.NumberLiteral, decimalStart, end);
+    assert_token(t, tokenizer.nextToken(), lexer::TokenKind.EndOfFile, end, end);
+}

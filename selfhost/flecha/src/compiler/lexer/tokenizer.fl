@@ -45,7 +45,7 @@ Token Tokenizer::nextToken(&self) {
         return self->scanWhile(tokenCtx, is_identifier_continue);
     }
 
-    singleKind, found := is_single_kind_start(byte);
+    singleKind, found := to_single_kind(byte);
     if found {
         tokenCtx.kind = singleKind;
         return self->scanSingleKind(tokenCtx);
@@ -53,13 +53,41 @@ Token Tokenizer::nextToken(&self) {
 
     if is_number_literal(byte) {
         tokenCtx.kind = TokenKind.NumberLiteral;
-        return self->scanWhile(tokenCtx, is_number_literal);
+        return self->scanNumber(tokenCtx);
+    }
+
+    if is_dot(byte) {
+        tokenCtx.kind = TokenKind.Dot;
+        return self->scanDots(tokenCtx);
     }
 
     self->cursor.advance();
     end := self->cursor.position();
     srcRange := source::SourceRange::init(start, end);
     return Token::init(TokenKind.Invalid, srcRange);
+}
+
+private Token Tokenizer::scanDots(&self, TokenContext ctx) {
+    self->cursor.advance();
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(ctx.startPosition, end);
+    dotToken := Token::init(ctx.kind, srcRange);
+
+    currByte, found := self->cursor.currentByte();
+    if !found or !is_dot(currByte) {
+        return dotToken;
+    }
+
+    nextByte, found := self->cursor.lookAhead(1);
+    if !found or !is_dot(nextByte) {
+        return dotToken;
+    }
+
+    self->cursor.advance();
+    self->cursor.advance();
+    end = self->cursor.position();
+    srcRange = source::SourceRange::init(ctx.startPosition, end);
+    return Token::init(TokenKind.Ellipsis, srcRange);
 }
 
 private Token Tokenizer::scanWhile(
@@ -82,10 +110,47 @@ private Token Tokenizer::scanWhile(
     return Token::init(ctx.kind, srcRange);
 }
 
-private Token Tokenizer::scanSingleKind(
-    &self,
-    TokenContext ctx
-) {
+private Token Tokenizer::scanNumber(&self, TokenContext ctx) {
+    currentByte, _ := self->cursor.currentByte();
+    if currentByte.cast<char> == '0' {
+        nextByte, oneFound := self->cursor.lookAhead(1);
+        twoAhead, twoFound := self->cursor.lookAhead(2);
+        if oneFound
+        and twoFound
+        and ascii::to_ascii_lowercase(nextByte.cast<char>) == 'x'
+        and is_hexadecimal(twoAhead) {
+            return self->scanHex(ctx);
+        }
+    }
+
+    integerToken := self->scanWhile(ctx, is_number_literal);
+    currentByte, found := self->cursor.currentByte();
+    if !found or currentByte.cast<char> != '.' {
+        return integerToken;
+    }
+
+    oneAhead, found := self->cursor.lookAhead(1);
+    if !found or !is_number_literal(oneAhead) {
+        return integerToken;
+    }
+
+    self->cursor.advance(); // consume '.'
+    Token _ = self->scanWhile(ctx, is_number_literal);
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(ctx.startPosition, end);
+    return Token::init(TokenKind.FloatLiteral, srcRange);
+}
+
+private Token Tokenizer::scanHex(&self, TokenContext ctx) {
+    self->cursor.advance(); // consumes the '0'
+    self->cursor.advance(); // consumes the 'x'
+    Token _ = self->scanWhile(ctx, is_hexadecimal);
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(ctx.startPosition, end);
+    return Token::init(ctx.kind, srcRange);
+}
+
+private Token Tokenizer::scanSingleKind(&self, TokenContext ctx) {
     self->cursor.advance();
     end := self->cursor.position();
     srcRange := source::SourceRange::init(ctx.startPosition, end);
@@ -115,7 +180,15 @@ bool is_number_literal(u8 byte) {
     return ascii::is_ascii_digit(byte.cast<char>);
 }
 
-(TokenKind, bool) is_single_kind_start(u8 byte) {
+bool is_dot(u8 byte) {
+    return byte.cast<char> == '.';
+}
+
+bool is_hexadecimal(u8 byte) {
+    return ascii::is_ascii_hex_digit(byte.cast<char>);
+}
+
+(TokenKind, bool) to_single_kind(u8 byte) {
     char c = byte.cast<char>;
     if c == '[' {
         return (TokenKind.LBracket, true);

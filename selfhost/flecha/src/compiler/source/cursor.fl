@@ -1,6 +1,9 @@
 module source;
 under namespace root::compiler;
 
+@imports
+    :: lib::std::math::integer;
+
 quiver structure SourceCursor {
     private &const SourceText text;
     private SourcePosition position;
@@ -15,6 +18,19 @@ SourceCursor SourceCursor::init(&const SourceText text) override <-text {
 
 SourcePosition SourceCursor::position(&const self) {
     return self->position;
+}
+
+(u8, bool) SourceCursor::lookAhead(&const self, usize offset = 0) {
+    if offset == 0 {
+        return self->currentByte();
+    }
+
+    netOffset, addErr := integer::checked_add(self->position.offset, offset);
+    if addErr != none {
+        return (none, false);
+    }
+
+    return self->text->byteAt(netOffset);
 }
 
 (u8, bool) SourceCursor::currentByte(&const self) {

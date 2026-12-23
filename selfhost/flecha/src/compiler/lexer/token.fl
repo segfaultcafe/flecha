@@ -16,7 +16,10 @@ quiver enum TokenKind: u8 {
     RCurly,
     Comma,
     SemiColon,
-    NumberLiteral
+    NumberLiteral,
+    FloatLiteral,
+    Dot,
+    Ellipsis,
 }
 
 quiver structure Token {

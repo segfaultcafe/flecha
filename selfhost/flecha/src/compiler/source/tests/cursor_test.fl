@@ -110,3 +110,140 @@ test repeated_advancement_at_eof_leaves_position_unchanged(&testing::UnitTest t)
     assert_advance_pair(t, byte, 0, found, false);
     assert_positions(t, cursor.position(), eofPosition);
 }
+
+test default_and_zero_lookahead_inspect_the_current_byte(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    cursor := source::SourceCursor::init(&text);
+    cursor.advance();
+    expectedPosition := source::position_at(1, 1, 2);
+
+    byte, found := cursor.lookAhead();
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.lookAhead(0);
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.currentByte();
+    assert_advance_pair(t, byte, 'b', found, true);
+}
+
+test repeated_lookahead_does_not_consume_bytes(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    cursor := source::SourceCursor::init(&text);
+    initialPosition := source::position_at(0, 1, 1);
+
+    byte, found := cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), initialPosition);
+
+    byte, found = cursor.lookAhead(2);
+    assert_advance_pair(t, byte, 'c', found, true);
+    assert_positions(t, cursor.position(), initialPosition);
+
+    byte, found = cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), initialPosition);
+
+    byte, found = cursor.advance();
+    assert_advance_pair(t, byte, 'a', found, true);
+    assert_positions(t, cursor.position(), source::position_at(1, 1, 2));
+}
+
+test lookahead_is_relative_and_does_not_advance_across_newlines(&testing::UnitTest t) {
+    text := source::SourceText::init("a\nbc");
+    cursor := source::SourceCursor::init(&text);
+    cursor.advance();
+    expectedPosition := source::position_at(1, 1, 2);
+
+    byte, found := cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.lookAhead(2);
+    assert_advance_pair(t, byte, 'c', found, true);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.advance();
+    assert_advance_pair(t, byte, '\n', found, true);
+    assert_positions(t, cursor.position(), source::position_at(2, 2, 1));
+}
+
+test lookahead_at_and_beyond_source_end_returns_not_found(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    cursor := source::SourceCursor::init(&text);
+    cursor.advance();
+    expectedPosition := source::position_at(1, 1, 2);
+
+    byte, found := cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 'c', found, true);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.lookAhead(2);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.lookAhead(3);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.currentByte();
+    assert_advance_pair(t, byte, 'b', found, true);
+}
+
+test lookahead_on_empty_source_returns_not_found(&testing::UnitTest t) {
+    text := source::SourceText::init("");
+    cursor := source::SourceCursor::init(&text);
+    initialPosition := source::position_at(0, 1, 1);
+
+    byte, found := cursor.lookAhead();
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), initialPosition);
+
+    byte, found = cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), initialPosition);
+
+    byte, found = cursor.lookAhead(usize.max_value);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), initialPosition);
+}
+
+test lookahead_at_eof_preserves_the_final_position(&testing::UnitTest t) {
+    text := source::SourceText::init("a\n");
+    cursor := source::SourceCursor::init(&text);
+    cursor.advance();
+    cursor.advance();
+    eofPosition := source::position_at(2, 2, 1);
+
+    byte, found := cursor.lookAhead();
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), eofPosition);
+
+    byte, found = cursor.lookAhead(1);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), eofPosition);
+
+    byte, found = cursor.lookAhead(usize.max_value);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), eofPosition);
+}
+
+test overflowing_lookahead_does_not_wrap_to_an_earlier_byte(&testing::UnitTest t) {
+    text := source::SourceText::init("abc");
+    cursor := source::SourceCursor::init(&text);
+    cursor.advance();
+    expectedPosition := source::position_at(1, 1, 2);
+
+    byte, found := cursor.lookAhead(usize.max_value);
+    assert_advance_pair(t, byte, 0, found, false);
+    assert_positions(t, cursor.position(), expectedPosition);
+
+    byte, found = cursor.currentByte();
+    assert_advance_pair(t, byte, 'b', found, true);
+
+    byte, found = cursor.advance();
+    assert_advance_pair(t, byte, 'b', found, true);
+    assert_positions(t, cursor.position(), source::position_at(2, 1, 3));
+}
