@@ -1,0 +1,21 @@
+module source;
+under namespace root::compiler;
+
+quiver structure SourceRange {
+    SourcePosition start, end;
+};
+
+SourceRange SourceRange::init(SourcePosition start, SourcePosition end) override {
+    return build SourceRange {
+        self.start = start;
+        self.end = end;
+    };
+}
+
+usize SourceRange::len(&const self) {
+    return self->end.offset - self->start.offset;
+}
+
+bool SourceRange::isEmpty(&const self) {
+    return self->end.offset == self->start.offset;
+}

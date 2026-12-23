@@ -1,0 +1,38 @@
+module source_test;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::source
+    :: lib::std::tests::{testing, asserts};
+
+test same_start_and_end_returns_empty(&testing::UnitTest t) {
+    pos := source::SourcePosition::init();
+    sRange := source::SourceRange::init(pos, pos);
+    usize len = sRange.len();
+    usize expectedLen = 0;
+
+    asserts::numeric_equal(t, &len, &expectedLen, "source range has zero length");
+    asserts::is_true(t, sRange.isEmpty(), "source range is empty");
+}
+
+test one_byte_source_range_distance(&testing::UnitTest t) {
+    start := source::SourcePosition::init();
+    end := source::position_at(1, 1, 2);
+    sRange := source::SourceRange::init(start, end);
+    usize len = sRange.len();
+    usize expectedLen = 1;
+
+    asserts::numeric_equal(t, &len, &expectedLen, "source range has length one");
+    asserts::is_false(t, sRange.isEmpty(), "source range is not empty");
+}
+
+test multiple_bytes_crossing_newline(&testing::UnitTest t) {
+    start := source::SourcePosition::init();
+    end := source::position_at(5, 3, 3);
+    sRange := source::SourceRange::init(start, end);
+    usize len = sRange.len();
+    usize expectedLen = 5;
+
+    asserts::numeric_equal(t, &len, &expectedLen, "multiline range length counts bytes");
+    asserts::is_false(t, sRange.isEmpty(), "multiline source range is not empty");
+}

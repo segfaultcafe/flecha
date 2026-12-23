@@ -6,13 +6,6 @@ under namespace root::compiler;
     :: lib::std::tests::testing
     :: lib::std::tests::asserts;
 
-source::SourcePosition position_at(usize offset, u32 line, u32 column) {
-    return build source::SourcePosition {
-        self.offset = offset;
-        self.line = line;
-        self.column = column;
-    };
-}
 
 void assert_positions(
     &testing::UnitTest t,
@@ -43,21 +36,21 @@ void assert_positions(
 
 test initial_position_init(&testing::UnitTest t) {
     position := source::SourcePosition::init();
-    expectedPosition := position_at(0, 1, 1);
+    expectedPosition := source::position_at(0, 1, 1);
     assert_positions(t, position, expectedPosition);
 }
 
 test source_position_advance_no_newline(&testing::UnitTest t) {
     position := source::SourcePosition::init();
     position.advance(3);
-    expectedPosition := position_at(1, 1, 2);
+    expectedPosition := source::position_at(1, 1, 2);
     assert_positions(t, position, expectedPosition);
 }
 
 test source_position_advance_newline(&testing::UnitTest t) {
     position := source::SourcePosition::init();
     position.advance('\n'.cast<u8>);
-    expectedPosition := position_at(1, 2, 1);
+    expectedPosition := source::position_at(1, 2, 1);
     assert_positions(t, position, expectedPosition);
 }
 
@@ -66,6 +59,6 @@ test source_position_advance_byte_to_newline(&testing::UnitTest t) {
     position.advance(3);
     position.advance('\n'.cast<u8>);
     position.advance(3);
-    expectedPosition := position_at(3, 2, 2);
+    expectedPosition := source::position_at(3, 2, 2);
     assert_positions(t, position, expectedPosition);
 }

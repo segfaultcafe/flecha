@@ -1,0 +1,64 @@
+module lexer_test;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::lexer
+    :: root::compiler::source
+    :: lib::std::tests::{testing, asserts};
+
+test identifier_token_preserves_kind_and_range(&testing::UnitTest t) {
+    start := build source::SourcePosition {
+        self.offset = 7;
+        self.line = 2;
+        self.column = 3;
+    };
+    end := build source::SourcePosition {
+        self.offset = 10;
+        self.line = 2;
+        self.column = 6;
+    };
+    expectedRange := source::SourceRange::init(start, end);
+    expectedKind := lexer::TokenKind.Identifier;
+
+    token := lexer::Token::init(expectedKind, expectedRange);
+
+    asserts::equal<lexer::TokenKind>(
+        t,
+        &expectedKind,
+        &token.kind,
+        "identifier token preserves its kind"
+    );
+    asserts::equal<source::SourceRange>(
+        t,
+        &expectedRange,
+        &token.sourceRange,
+        "identifier token preserves both source positions"
+    );
+    asserts::is_false(t, token.sourceRange.isEmpty(), "identifier range is nonempty");
+}
+
+test eof_token_preserves_kind_and_empty_range(&testing::UnitTest t) {
+    position := build source::SourcePosition {
+        self.offset = 42;
+        self.line = 4;
+        self.column = 7;
+    };
+    expectedRange := source::SourceRange::init(position, position);
+    expectedKind := lexer::TokenKind.EndOfFile;
+
+    token := lexer::Token::init(expectedKind, expectedRange);
+
+    asserts::equal<lexer::TokenKind>(
+        t,
+        &expectedKind,
+        &token.kind,
+        "EOF token preserves its kind"
+    );
+    asserts::equal<source::SourceRange>(
+        t,
+        &expectedRange,
+        &token.sourceRange,
+        "EOF token preserves its source position"
+    );
+    asserts::is_true(t, token.sourceRange.isEmpty(), "EOF range is empty");
+}

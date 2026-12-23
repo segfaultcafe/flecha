@@ -1,7 +1,7 @@
 module source;
 under namespace root::compiler;
 
-structure SourcePosition {
+quiver structure SourcePosition {
     usize offset;
     u32 line, column;
 };

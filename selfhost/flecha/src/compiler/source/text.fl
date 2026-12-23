@@ -1,7 +1,7 @@
 module source;
 under namespace root::compiler;
 
-structure SourceText {
+quiver structure SourceText {
     private string contents;
 };
 

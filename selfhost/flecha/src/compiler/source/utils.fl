@@ -1,0 +1,10 @@
+module source;
+under namespace root::compiler;
+
+quiver SourcePosition position_at(usize offset, u32 line, u32 column) {
+    return build SourcePosition {
+        self.offset = offset;
+        self.line = line;
+        self.column = column;
+    };
+}

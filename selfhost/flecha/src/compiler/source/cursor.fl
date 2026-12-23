@@ -1,7 +1,7 @@
 module source;
 under namespace root::compiler;
 
-structure SourceCursor {
+quiver structure SourceCursor {
     private &const SourceText text;
     private SourcePosition position;
 };

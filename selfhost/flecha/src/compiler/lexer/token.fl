@@ -1,0 +1,27 @@
+module lexer;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::source;
+
+quiver enum TokenKind: u8 {
+    default Invalid,
+    Identifier,
+    EndOfFile
+}
+
+quiver structure Token {
+    TokenKind kind;
+    source::SourceRange sourceRange
+        = source::SourceRange::init(
+                source::SourcePosition::init(),
+                source::SourcePosition::init()
+        );
+};
+
+Token Token::init(TokenKind kind, source::SourceRange srcRange) override {
+    return build Token {
+        self.kind = kind;
+        self.sourceRange = srcRange;
+    };
+}

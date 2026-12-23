@@ -1,0 +1,71 @@
+module lexer;
+under namespace root::compiler;
+
+@imports
+    :: root::compiler::source
+    :: lib::std::text::ascii;
+
+quiver structure Tokenizer {
+    private source::SourceCursor cursor;
+};
+
+Tokenizer Tokenizer::init(&const source::SourceText text) override <-text {
+    return build Tokenizer {
+        self.cursor = source::SourceCursor::init(text);
+    };
+}
+
+Token Tokenizer::nextToken(&self) {
+    self->skipWhitespace();
+    start := self->cursor.position();
+    byte, found := self->cursor.currentByte();
+
+    if !found {
+        srcRange := source::SourceRange::init(start, start);
+        return Token::init(TokenKind.EndOfFile, srcRange);
+    }
+
+    if is_identifier_start(byte) {
+        return self->scanIdentifier(start);
+    }
+
+    self->cursor.advance();
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(start, end);
+    return Token::init(TokenKind.Invalid, srcRange);
+}
+
+private Token Tokenizer::scanIdentifier(&self, source::SourcePosition start) {
+    self->cursor.advance();
+    while true {
+        nextByte, hasNext := self->cursor.currentByte();
+        if !hasNext or !is_identifier_continue(nextByte) {
+            break;
+        }
+
+        self->cursor.advance();
+    }
+
+    end := self->cursor.position();
+    srcRange := source::SourceRange::init(start, end);
+    return Token::init(TokenKind.Identifier, srcRange);
+}
+
+private void Tokenizer::skipWhitespace(&self) {
+    while true {
+        byte, found := self->cursor.currentByte();
+        if !found or !ascii::is_ascii_whitespace(byte.cast<char>) {
+            break;
+        }
+
+        self->cursor.advance();
+    }
+}
+
+bool is_identifier_start(u8 byte) {
+    return ascii::is_ascii_alphabetic(byte.cast<char>) or byte == '_'.cast<u8>;
+}
+
+bool is_identifier_continue(u8 byte) {
+    return ascii::is_ascii_alphanumeric(byte.cast<char>) or byte == '_'.cast<u8>;
+}
