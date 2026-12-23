@@ -125,6 +125,7 @@ call s:FollowTheme('flechaType', '@type', 'Type')
 call s:FollowTheme('flechaBuiltinTypeSet', '@type.builtin', 'Type')
 call s:FollowTheme('flechaTypeSetName', '@type.definition', 'Type')
 call s:FollowTheme('flechaFunction', '@function', 'Function')
+call s:FollowTheme('@lsp.type.callable.flecha', '@function', 'Function')
 call s:FollowTheme('flechaMethod', '@function.method', 'Function')
 call s:FollowTheme('flechaParameter', '@variable.parameter', 'Identifier')
 call s:FollowTheme('flechaVariable', '@variable', 'Identifier')
@@ -161,6 +162,10 @@ call s:FollowTheme('flechaLineComment', '@comment', 'Comment')
 call s:FollowTheme('flechaBlockComment', '@comment', 'Comment')
 call s:FollowTheme('flechaTodo', '@comment.todo', 'Todo')
 
-delfunction s:FollowTheme
+" Custom semantic token groups are cleared when a colorscheme is reloaded.
+augroup flecha_callable_highlight
+    autocmd!
+    autocmd ColorScheme * call <SID>FollowTheme('@lsp.type.callable.flecha', '@function', 'Function')
+augroup END
 
 let b:current_syntax = 'flecha'

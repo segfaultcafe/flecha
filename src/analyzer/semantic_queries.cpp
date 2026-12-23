@@ -55,6 +55,14 @@ SemanticItemKind DefaultItemKind(semantic::SymbolKind kind) {
     return SemanticItemKind::Expression;
 }
 
+bool IsCallableValue(const semantic::Symbol& symbol) {
+    using semantic::SymbolKind;
+    return (symbol.Kind() == SymbolKind::Parameter ||
+            symbol.Kind() == SymbolKind::LocalVariable ||
+            symbol.Kind() == SymbolKind::ModuleConstant) &&
+           symbol.Type().Kind() == semantic::SemanticTypeKind::Function;
+}
+
 std::string DisplayName(const semantic::Symbol& symbol) {
     if (symbol.Kind() == semantic::SymbolKind::Function) {
         const auto& function =
@@ -130,9 +138,10 @@ std::vector<SemanticOccurrence> BehaviorOccurrences(
     std::vector<SemanticOccurrence> result;
     const auto add = [&](source::SourceRange range, std::string name,
                          std::string type, SemanticItemKind kind,
-                         source::SourceRange definition = {}) {
+                         source::SourceRange definition = {},
+                         bool isCallable = false) {
         result.push_back({range, std::move(name), std::move(type), kind,
-                          definition, range == definition});
+                          definition, range == definition, isCallable});
     };
     for (const auto& contract : model.Behaviors()) {
         const auto& syntax = *contract.declaration;
@@ -185,7 +194,10 @@ std::vector<SemanticOccurrence> BehaviorOccurrences(
                 if (i > 0 && i - 1 < method.signature.key.parameters.size())
                     type = method.signature.key.parameters[i - 1].Name();
                 add(parameter.NameRange(), parameter.Name(), type,
-                    SemanticItemKind::Parameter, parameter.NameRange());
+                    SemanticItemKind::Parameter, parameter.NameRange(),
+                    i > 0 && i - 1 < method.signature.key.parameters.size() &&
+                        method.signature.key.parameters[i - 1].Kind() ==
+                            semantic::SemanticTypeKind::Function);
             }
         }
     }
@@ -375,11 +387,13 @@ std::vector<SemanticOccurrence> SemanticQueries::Occurrences(
     std::vector<SemanticOccurrence> result;
     const auto add = [&](source::SourceRange range, std::string name,
                          std::string type, SemanticItemKind kind,
-                         source::SourceRange declarationRange) {
+                         source::SourceRange declarationRange,
+                         bool isCallable = false) {
         if (!SameFile(range, file) || range.Empty()) return;
         SemanticOccurrence occurrence{
-            range, std::move(name),  std::move(type),
-            kind,  declarationRange, range == declarationRange};
+            range,     std::move(name),  std::move(type),
+            kind,      declarationRange, range == declarationRange,
+            isCallable};
         const auto duplicate = std::find_if(
             result.begin(), result.end(), [&](const auto& existing) {
                 return existing.range == occurrence.range &&
@@ -394,11 +408,13 @@ std::vector<SemanticOccurrence> SemanticQueries::Occurrences(
         const std::string displayName(TerminalName(name));
         add(IdentifierRange(std::move(range), name), displayName,
             symbol.Type().Name(), ItemKind(symbol),
-            _model.SourceOrigin(symbol.DeclarationRange()));
+            _model.SourceOrigin(symbol.DeclarationRange()),
+            IsCallableValue(symbol));
     };
 
     for (const auto& item : BehaviorOccurrences(_model))
-        add(item.range, item.name, item.type, item.kind, item.declarationRange);
+        add(item.range, item.name, item.type, item.kind, item.declarationRange,
+            item.isCallable);
 
     for (const auto& [declaration, contract] : _model._decorationContracts) {
         add(declaration->NameRange(), declaration->Name(), "decoration",
@@ -414,7 +430,9 @@ std::vector<SemanticOccurrence> SemanticQueries::Occurrences(
                 if (parameter.syntax->type)
                     add(parameter.syntax->nameRange, parameter.syntax->name,
                         parameter.type.Name(), SemanticItemKind::Parameter,
-                        parameter.syntax->nameRange);
+                        parameter.syntax->nameRange,
+                        parameter.type.Kind() ==
+                            semantic::SemanticTypeKind::Function);
         }
     }
     for (const auto& [application, declaration] : _model._decorationBindings) {
@@ -437,17 +455,19 @@ std::vector<SemanticOccurrence> SemanticQueries::Occurrences(
         if (Queryable(*symbol) && !IsBuildSelf(*symbol))
             add(symbol->DeclarationRange(), DisplayName(*symbol),
                 symbol->Type().Name(), ItemKind(*symbol),
-                symbol->DeclarationRange());
+                symbol->DeclarationRange(), IsCallableValue(*symbol));
     for (const auto& [expression, field] : _model._fields)
         if (Queryable(*field))
             add(expression->MemberRange(), expression->Member(),
                 field->type.Name(), SemanticItemKind::Field,
-                field->syntax->NameRange());
+                field->syntax->NameRange(),
+                field->type.Kind() == semantic::SemanticTypeKind::Function);
     for (const auto& structure : _model._structures)
         for (const auto& field : structure->fields)
             if (Queryable(field))
                 add(field.syntax->NameRange(), field.name, field.type.Name(),
-                    SemanticItemKind::Field, field.syntax->NameRange());
+                    SemanticItemKind::Field, field.syntax->NameRange(),
+                    field.type.Kind() == semantic::SemanticTypeKind::Function);
     for (const auto& [expression, method] : _model._methods)
         addSymbol(expression->MemberRange(), expression->Member(), *method);
 

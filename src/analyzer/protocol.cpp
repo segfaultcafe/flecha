@@ -242,7 +242,9 @@ std::string SemanticOccurrenceResult(const SemanticOccurrence& occurrence) {
            ",\"kind\":" + json::Quote(SemanticKindName(occurrence.kind)) +
            ",\"declaration\":" + RangeResult(occurrence.declarationRange) +
            ",\"isDeclaration\":" +
-           (occurrence.isDeclaration ? "true" : "false") + "}";
+           (occurrence.isDeclaration ? "true" : "false") +
+           ",\"isCallable\":" + (occurrence.isCallable ? "true" : "false") +
+           "}";
 }
 
 std::string UpdateError(std::string_view id, OverlayUpdateResult result) {

@@ -1,0 +1,269 @@
+IFG: 2026-0008
+Title: Decoration-Based Behavioral Contracts
+Author: Flecha Project
+Type: Standards Track
+Topic: Language
+Status: Draft
+Created: 2026-12-22
+Target: Flecha 0.5.0
+Requires: 2026-0006
+Implementation: Not Started
+Release-Impact: Optional
+
+Abstract
+--------
+
+Introduce optional behavioral contracts through function decorations. A
+precondition describes what a caller must establish; a postcondition describes
+what the implementation must establish on return. A deterministic verifier
+checks these obligations independently of the person or AI that wrote the
+code. The initial milestone covers loop-free scalar functions.
+
+This is a design target for the next minor release, not implemented syntax or
+a release blocker. Acceptance, solver selection, and implementation remain
+pending. This IFG extends the decoration model of IFG 2026-0006; it does not
+change existing behavior derivation rules.
+
+Motivation and assertion comparison
+-----------------------------------
+
+Types and ownership rules do not express every intended result. A maximum
+function can be well typed and memory safe while returning the smaller input.
+Behavioral contracts make such requirements explicit and checkable during
+refactoring and AI-assisted implementation.
+
+A runtime assertion evaluates a condition during one execution. A verified
+contract establishes a property for every input satisfying its preconditions
+within the verifier's supported semantics. Contract expressions do not run,
+insert assertion failures, or change Flecha's explicit crash effects. Runtime
+assertions, optional checked wrappers, and contract-guided testing are separate
+features outside this milestone.
+
+A proof establishes the written specification. Human review must still decide
+whether that specification captures the intended behavior. Verification does
+not replace integration testing or testing of unmodeled environments.
+
+Proposed source interface
+-------------------------
+
+The following examples are proposed and are not accepted by Flecha 0.4:
+
+    @requires(value < u32.max_value)
+    @ensures(result == value + 1)
+    @ensures(result > value)
+    u32 increment(u32 value) {
+        return value + 1;
+    }
+
+    @ensures(result >= left and result >= right)
+    @ensures(result == left or result == right)
+    i32 maximum(i32 left, i32 right) {
+        if left > right {
+            return left;
+        }
+        return right;
+    }
+
+The requires and ensures spellings denote designated contract decorations,
+resolved by declaration identity rather than an arbitrary declaration's name.
+Their standard-library location, imports, and declaration syntax are open
+questions. Examples omit those imports until that interface is settled.
+
+Unlike current decoration arguments, these arguments are typed symbolic
+predicates, not bool values that must be available during compilation. This
+requires language and compiler support; an ordinary library decoration with a
+bool or stringv argument cannot supply verification by itself.
+
+Proposed contract semantics
+---------------------------
+
+The following rules describe the proposed milestone, subject to draft review:
+
+1. A function bearing a contract is a verification target. Multiple requires
+   clauses form a conjunction; multiple ensures clauses also form a
+   conjunction. An absent precondition means true. No extra verified marker
+   is needed to activate checking.
+
+2. Predicates must have type bool and have no side effects. Initially they
+   may reference scalar parameters, scalar constants, integer bounds, and
+   supported scalar operators. An ensures predicate may also reference the
+   single scalar return value as result. Locals are not visible in contracts.
+   Calls in predicates and general quoted-expression metaprogramming are
+   deferred.
+
+3. Parameter names in predicates denote entry values, including when the
+   implementation later assigns to its local parameters. result is contextual
+   to postconditions. Ambiguity with a parameter named result must receive a
+   diagnostic; the language must not silently bind the wrong value.
+
+4. The body may assume its preconditions. Every reachable return must satisfy
+   every postcondition under that assumption. Unsatisfiable preconditions must
+   be diagnosed for this initial subset rather than allowing a vacuous proof
+   to be reported as a useful verified function. Solver uncertainty about
+   satisfiability must remain inconclusive.
+
+5. Every direct call to a contracted function must establish its preconditions
+   from the caller's path facts. This includes calls from unannotated functions;
+   those callers must not silently bypass checking. After a verified call, the
+   caller may use the callee's postconditions with actual arguments substituted
+   for entry parameters. Only successfully checked bodies may supply assumed
+   postconditions. Recursive dependency cycles are deferred.
+
+6. Normal compilation must check annotated bodies and affected call sites.
+   Failure, unsupported constructs in required analysis, missing verification
+   dependencies, or solver uncertainty must prevent successful compilation of
+   that program. Unrelated unannotated code remains outside verification.
+   A standalone verification command may improve iteration later but must not
+   be the only enforcement point.
+
+7. Public functions callable from outside the checked compilation boundary
+   cannot silently assume preconditions. The initial milestone rejects
+   preconditions on exported functions; checked entry wrappers and separately
+   verified package summaries require a later design. Exported postcondition-
+   only functions may be checked when their bodies fit the subset.
+
+8. Indirect calls and taking a contracted function as a callable value are
+   initially unsupported. The compiler must reject contract erasure through
+   these paths until callable contract compatibility is specified. Any other
+   boundary that would lose a required obligation must also be rejected.
+
+Scalar semantics and scope
+--------------------------
+
+The verifier and predicate evaluation must use the existing language semantics,
+not mathematical integer arithmetic substituted for executable arithmetic.
+Integer +, -, and * wrap at the operand width, including signed types.
+Comparisons preserve signedness, and logical operators preserve their existing
+evaluation rules. Target-dependent integer widths must use the selected
+compilation target. Unsupported operations are diagnosed explicitly.
+
+Without increment's precondition, its second postcondition is false for
+u32.max_value: the result wraps to zero. This is a required counterexample.
+
+The initial implementation supports bool and fixed-width integer parameters
+and a single scalar result, local scalar declarations and assignments,
+conditionals, returns, and acyclic direct calls to verified scalar functions.
+The first operator set includes comparisons, logical operations, and integer
+addition, subtraction, and multiplication. Every reachable path must return.
+
+Loops, recursion, jumpto, division and remainder, shifts, casts, floating point,
+references, slices, strings, aggregates, generics, heap operations, unsafe
+operations, async, defer, indirect dispatch, external calls, global mutation,
+and crash paths are outside the initial subset. This is a verification limit,
+not a change to their validity in unrelated unannotated Flecha code.
+
+Functions in the initial subset terminate under the modeled scalar semantics.
+That statement does not rule out environmental failures such as resource
+exhaustion, and it does not define a general termination contract.
+
+Decoration and behavior integration
+-----------------------------------
+
+The compiler needs function targets for designated contract decorations,
+symbolic predicate storage, binding in the decorated function's parameter
+scope, contextual result binding, and repeated contract applications. Existing
+metadata arguments continue to require compile-time values. Arbitrary user
+decorations do not acquire verifier privileges by using a matching name.
+
+Behaviors keep their current responsibility: derive interface implementations
+for structures and enums. They do not gain access to arbitrary function ASTs
+or permission to rewrite existing bodies. Future support for receiver methods
+must verify generated implementations after expansion and handwritten
+overrides against their applicable contracts. Method, interface, and inheritance
+contract compatibility are deferred from the scalar milestone.
+
+Compatibility and trusted boundary
+-----------------------------------
+
+Existing unannotated programs retain their language semantics and runtime
+representation. Decorations must not implicitly turn ordinary functions into
+crashable functions or change native calling conventions. Contract names and
+result must not become globally reserved words.
+
+The verifier operates from typed lowering into an explicitly specified scalar
+verification model with source provenance. A passing check establishes the
+modeled body's contract, conditional on the trusted implementation. Initially
+the trusted components include parsing, semantic analysis, lowering, the
+obligation generator, the solver, LLVM code generation, and relevant runtime
+and platform behavior. This is not verification of emitted machine code.
+
+No independent proof checker or proof-producing solver is required by this
+milestone. Any solver used as an authority is part of the trusted base. AI
+output is never evidence of a successful proof.
+
+Diagnostics and tooling
+-----------------------
+
+Verification must distinguish these outcomes:
+
+- Proven: all required obligations were established.
+- Counterexample: an obligation was disproved; report input values and the
+  relevant path when the solver can provide them.
+- Inconclusive: a timeout, resource limit, or solver limitation prevented a
+  verdict. This must not be reported as a counterexample or a proof.
+
+Invalid predicates and unsupported verification constructs receive distinct
+source diagnostics. Report the relevant decoration, return or call site, and
+callee declaration where appropriate. Existing analyzer/LSP diagnostics must
+carry these locations so people and agents can repair the actual obligation.
+There must be no silent downgrade to runtime checks or unverified assumptions.
+
+Any future result cache must include body and contract dependencies, verifier
+and solver versions, configuration, and the selected target semantics. Until
+that invalidation is implemented, recheck rather than reuse stale results.
+
+Implementation and validation milestones
+-----------------------------------------
+
+1. Settle the remaining source-interface and enforcement questions; accept the
+   IFG before treating its semantics as implemented language behavior.
+2. Add contract targets, symbolic predicate ASTs, binding, and typing with
+   negative tests for ordinary runtime metadata arguments and name collisions.
+3. Define the scalar verification semantics and generate obligations from the
+   typed bound program with deterministic source mappings.
+4. Integrate a solver with bounded resources and explicit outcome handling.
+5. Enforce body and call-site checking in normal compilation and analyzer
+   diagnostics. Preserve existing behavior for unannotated programs.
+6. Update editor support and reference documentation; demonstrate the supported
+   behavior through positive, negative, and inconclusive regression coverage.
+
+Required acceptance examples include:
+
+- maximum verifies, while a version returning the smaller input fails;
+- increment verifies with its precondition and fails without it;
+- a caller passing u32.max_value to increment fails at the call site;
+- a path-guarded call establishes the same precondition successfully;
+- reassigned parameters retain entry-value meaning in postconditions;
+- signed wrapping and boundary values match executable Flecha behavior;
+- contradictory preconditions are diagnosed;
+- an unsupported body, unverified callee, indirect-call escape, exported
+  precondition, or inconclusive solver result cannot produce success;
+- changes to a callee's contract invalidate dependent caller conclusions;
+- valid unannotated code keeps its runtime behavior and crash effects.
+
+Rejected alternatives
+---------------------
+
+Ordinary bool metadata cannot represent unknown inputs at compilation time.
+String contracts would introduce a second parsing and name-resolution path
+with weaker tooling. Generated runtime assertions check only executions and
+introduce a separate failure policy. None replaces symbolic verification.
+
+Dedicated requires/ensures clauses remain a possible syntax alternative, but
+the selected direction reuses decoration placement. A general macro system,
+dependent types, a proof assistant, and verified compiler backends are not
+prerequisites for this first milestone.
+
+Open questions
+--------------
+
+- How are designated contract decorations declared, imported, and identified
+  without exposing unrestricted compiler plugins?
+- What internal representation expresses a typed symbolic predicate while
+  preserving existing decoration metadata rules?
+- Which solver, licensing, packaging, and default resource limits fit Flecha's
+  supported host platforms and reproducible builds?
+- What optional command and machine-readable reporting help inspect obligations
+  without weakening normal compilation enforcement?
+- When should checked public wrappers, methods, specification helpers, loops,
+  and collection invariants extend the verified subset?

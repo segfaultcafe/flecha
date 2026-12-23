@@ -58,6 +58,8 @@ struct SemanticOccurrence final {
     SemanticItemKind kind = SemanticItemKind::Expression;
     source::SourceRange declarationRange;
     bool isDeclaration = false;
+    // Highlight callable values without changing their symbol/navigation kind.
+    bool isCallable = false;
 };
 
 struct SemanticRename final {
