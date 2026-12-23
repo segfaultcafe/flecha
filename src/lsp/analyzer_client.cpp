@@ -589,7 +589,9 @@ std::vector<AnalyzerSemanticToken> SubprocessAnalyzerClient::SemanticTokens(
             analyzer::json::Field(*token, "range");
         if (!range) throw std::runtime_error("semantic token has no range");
         tokens.push_back({RequiredRange(*range), RequiredString(*token, "kind"),
-                          RequiredBool(*token, "isDeclaration")});
+                          RequiredBool(*token, "isDeclaration"),
+                          analyzer::json::Field(*token, "isCallable") &&
+                              RequiredBool(*token, "isCallable")});
     }
     return tokens;
 }

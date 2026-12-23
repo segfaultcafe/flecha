@@ -167,7 +167,9 @@ int CompletionKind(std::string_view kind) {
     return 25;
 }
 
-int SemanticTokenKind(std::string_view kind, std::string_view spelling = {}) {
+int SemanticTokenKind(std::string_view kind, std::string_view spelling,
+                      bool isCallable) {
+    if (isCallable) return 9;
     if (kind == "keyword") return 8;
     if (kind == "decoration" || kind == "behavior" || kind == "typeParameter")
         return 6;
@@ -425,7 +427,9 @@ std::vector<std::string> ProtocolServer::Handle(std::string_view messageText) {
                 "\"renameProvider\":true,"
                 "\"semanticTokensProvider\":{\"legend\":{"
                 "\"tokenTypes\":[\"function\",\"parameter\",\"variable\","
-                "\"property\",\"enum\",\"struct\",\"type\",\"self\",\"keyword\"],"
+                "\"property\",\"enum\",\"struct\",\"type\",\"self\","
+                "\"keyword\","
+                "\"callable\"],"
                 "\"tokenModifiers\":[\"declaration\",\"readonly\"]},"
                 "\"full\":true}},"
                 "\"serverInfo\":{\"name\":\"flecha-lsp\",\"version\":" +
@@ -604,8 +608,9 @@ std::vector<std::string> ProtocolServer::Handle(std::string_view messageText) {
                     if (token.kind == "moduleConstant") modifiers |= 2u;
                     data << deltaLine << ',' << deltaStart << ','
                          << end.character - start.character << ','
-                         << SemanticTokenKind(token.kind, spelling) << ','
-                         << modifiers;
+                         << SemanticTokenKind(token.kind, spelling,
+                                              token.isCallable)
+                         << ',' << modifiers;
                     previousLine = start.line;
                     previousCharacter = start.character;
                 }

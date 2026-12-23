@@ -58,6 +58,7 @@ struct AnalyzerSemanticToken final {
     AnalyzerRange range;
     std::string kind;
     bool isDeclaration = false;
+    bool isCallable = false;
 };
 
 struct AnalyzerRename final {

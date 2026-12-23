@@ -68,6 +68,79 @@ TEST_F(AnalyzerClientTests,
     client.Shutdown();
 }
 
+TEST_F(AnalyzerClientTests,
+       IdentifiesCallableValuesWithoutChangingSymbolKinds) {
+    const auto source = _root / "main.fl";
+    const std::string text = R"(module main;
+func BytePredicate(u8) => (bool);
+structure Filter { BytePredicate conditionFn; i32 count; };
+bool positive(u8 value) { return value > 0; }
+bool apply(BytePredicate conditionFn, u8 value) { return conditionFn(value); }
+bool run(&Filter filter, u8 value) {
+    BytePredicate typed = positive;
+    predicate := [](u8 nextByte) => (bool) { return nextByte > 0; };
+    bool result = typed(value) and predicate(value);
+    BytePredicate captured = [own predicate](u8 nextByte) => (bool) {
+        return predicate(nextByte);
+    };
+    return result and captured(value) and (filter->conditionFn)(value);
+}
+)";
+    flecha::lsp::SubprocessAnalyzerClient client(FLECHA_ANALYZER_FIXTURE);
+    client.Initialize(_root, std::nullopt);
+    client.Open(source, text, 1);
+    const auto snapshot = client.Diagnostics(source);
+    for (const auto& diagnostic : snapshot.diagnostics)
+        ADD_FAILURE() << diagnostic.message;
+    ASSERT_TRUE(snapshot.diagnostics.empty());
+
+    const auto tokens = client.SemanticTokens(source);
+    const auto expectToken =
+        [&](const std::string& snippet, std::size_t nameOffset,
+            const std::string& kind, bool isCallable, bool isDeclaration) {
+            const auto start = text.find(snippet);
+            ASSERT_NE(start, std::string::npos) << snippet;
+            const auto token = std::find_if(
+                tokens.begin(), tokens.end(), [&](const auto& candidate) {
+                    return candidate.range.startByte == start + nameOffset;
+                });
+            ASSERT_NE(token, tokens.end()) << snippet;
+            EXPECT_EQ(token->kind, kind) << snippet;
+            EXPECT_EQ(token->isCallable, isCallable) << snippet;
+            EXPECT_EQ(token->isDeclaration, isDeclaration) << snippet;
+        };
+    expectToken("BytePredicate conditionFn;", 14, "field", true, true);
+    expectToken("BytePredicate conditionFn,", 14, "parameter", true, true);
+    expectToken("return conditionFn(value)", 7, "parameter", true, false);
+    expectToken("->conditionFn)", 2, "field", true, false);
+    expectToken("BytePredicate typed", 14, "localVariable", true, true);
+    expectToken("typed(value)", 0, "localVariable", true, false);
+    expectToken("predicate :=", 0, "localVariable", true, true);
+    expectToken("predicate(value)", 0, "localVariable", true, false);
+    expectToken("predicate(nextByte)", 0, "localVariable", true, false);
+    expectToken("BytePredicate captured", 14, "localVariable", true, true);
+    expectToken("captured(value)", 0, "localVariable", true, false);
+    expectToken("func BytePredicate", 5, "callableType", false, true);
+    expectToken("bool positive", 5, "function", false, true);
+    expectToken("= positive", 2, "function", false, false);
+    expectToken("u8 value)", 3, "parameter", false, true);
+    expectToken("i32 count", 4, "field", false, true);
+    expectToken("bool result", 5, "localVariable", false, true);
+
+    const auto callOffset = text.find("return conditionFn(value)") + 7;
+    const auto hover = client.Hover(source, callOffset);
+    ASSERT_TRUE(hover);
+    EXPECT_EQ(hover->kind, "parameter");
+    const auto definition = client.Definition(source, callOffset);
+    ASSERT_TRUE(definition);
+    EXPECT_EQ(definition->startByte,
+              text.find("BytePredicate conditionFn,") + 14);
+    const auto rename = client.Rename(source, callOffset);
+    ASSERT_TRUE(rename);
+    EXPECT_EQ(rename->ranges.size(), 2u);
+    client.Shutdown();
+}
+
 }  // namespace
 
 TEST_F(AnalyzerClientTests, PreservesRelatedDecorationLocations) {

@@ -60,6 +60,21 @@
         }
       }
     ],
+    "semanticTokenTypes": [
+      {
+        "id": "callable",
+        "superType": "function",
+        "description": "A Flecha value with a callable type."
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "flecha",
+        "scopes": {
+          "callable": ["entity.name.function.flecha"]
+        }
+      }
+    ],
     "commands": [
       {
         "command": "flecha.restartLanguageServer",

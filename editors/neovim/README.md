@@ -54,6 +54,16 @@ rename then use Neovim's built-in LSP client. Semantic-token highlighting is
 available on Neovim 0.9 or newer. The syntax and indentation parts of the
 plugin remain usable on older Neovim versions.
 
+Callable parameters, local values, and fields use the semantic token group
+`@lsp.type.callable.flecha` for both declarations and references. This group
+follows the theme's function color by default, including when invoking a value
+such as `conditionFn(nextByte)`. Callable type names keep their type color.
+To choose a separate callable color, set the group after loading your theme:
+
+```lua
+vim.api.nvim_set_hl(0, "@lsp.type.callable.flecha", { fg = "#61afef" })
+```
+
 The plugin first looks for a complete relocatable release pair at
 `bin/flecha-lsp` and `bin/flecha` relative to the bundled runtime. If that pair
 is not present, it resolves `flecha` on `PATH` and prefers the sibling
